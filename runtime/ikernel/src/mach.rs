@@ -67,6 +67,26 @@ fn iokit_user_client_trap(a: &[u64]) -> u64 {
     crate::iokit::user_client_trap(a)
 }
 
+/// XNU's rule for task_name_for_pid, in its own order: the task itself, then root, then a target
+/// whose effective and real uids both match the caller's, then the entitlement.
+fn task_name_allowed(t: c_int, pid: i32) -> bool {
+    if t == ipc::current_task() {
+        return true;
+    }
+    let me = proc::cred_copy();
+    if me.euid == 0 {
+        return true;
+    }
+    let mut target = proc::Cred::default();
+    if proc::cred_of_pid(pid, &mut target) && target.euid == me.euid && target.ruid == me.ruid {
+        return true;
+    }
+    // SAFETY: g_exe_path is set at exec before guest threads run.
+    let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+    let mut value = [0u8; 8];
+    crate::codesign::entitlement(exe, c"com.apple.system-task-ports.name.safe", &mut value)
+}
+
 /// The IPC decoder can retain descriptor pointers through a synchronous MIG
 /// call. Give it stable inline storage, then receive into the original guest
 /// address. Most requests fit on the stack, larger ones allocate off the lock.
@@ -282,8 +302,10 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
         M_mk_timer_destroy_trap => ipc::mk_timer_destroy(a[0] as u32) as u64,
         M_mk_timer_arm_trap => ipc::mk_timer_arm(a[0] as u32, a[1]) as u64,
         M_mk_timer_arm_leeway_trap => {
-            // (name, flags, deadline, leeway)
-            ipc::mk_timer_arm(a[0] as u32, a[2]) as u64
+            // (name, flags, deadline, leeway): honor leeway unless MK_TIMER_CRITICAL (1) is set.
+            const MK_TIMER_CRITICAL: u64 = 1;
+            let leeway = if a[1] & MK_TIMER_CRITICAL != 0 { 0 } else { a[3] };
+            ipc::mk_timer_arm_leeway(a[0] as u32, a[2], leeway) as u64
         }
         M_mk_timer_cancel_trap => {
             let mut t: u64 = 0;
@@ -381,10 +403,15 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
             // (target_tport, pid, mach_port_name_t* t): launchd watches its jobs through these
             let pid = a[1] as i32;
             let t = proc::task_of_pid(pid);
-            // A task name lets launchd observe a job. Only the task itself or
-            // guest root may obtain a control right by looking up the pid.
+            // XNU allows task_name_for_pid for self, root, a target whose effective and real uids
+            // both match the caller's, or a caller holding com.apple.system-task-ports.name.safe.
+            // Only self or guest root may obtain a task control right by pid.
             let name = if n == M_task_name_for_pid {
-                ipc::task_name_port_name(t, pid)
+                if t >= 0 && task_name_allowed(t, pid) {
+                    ipc::task_name_port_name(t, pid)
+                } else {
+                    0
+                }
             } else if t >= 0 && (t == ipc::current_task() || proc::cred_copy().euid == 0) {
                 ipc::task_port_name(t, pid)
             } else {
@@ -654,5 +681,62 @@ mod tests {
         }
         assert_eq!(wait_until(100, || 100, |_| panic!("no wait due")), KERN_SUCCESS);
         assert_eq!(wait_until(100, || 101, |_| panic!("no wait due")), KERN_SUCCESS);
+    }
+
+    #[test]
+    fn task_name_for_pid_enforces_xnu_credential_rules() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let self_task = ipc::current_task();
+        let peer_task = ipc::task_create_for_spawn(2, self_task);
+        assert!(peer_task >= 0);
+        let saved_cred = proc::cred_copy();
+        // SAFETY: serialized by TEST_LOCK.
+        let saved_exe = unsafe { *crate::g_exe_path.get() };
+        unsafe { crate::global::copy_cstr(&mut *crate::g_exe_path.get(), b"/nonexistent-no-entitlement") };
+        proc::set_test_peer_proc(1, 2, peer_task, Some(proc::Cred::default()));
+
+        // Self is always allowed, even as unprivileged user.
+        unsafe {
+            (*proc::cred()).euid = 501;
+            (*proc::cred()).ruid = 501;
+        }
+        assert!(task_name_allowed(self_task, 1));
+
+        // Non-root querying another task with a mismatched target cred (pid 2 has 0/0) is refused.
+        assert!(!task_name_allowed(peer_task, 2));
+
+        // Non-root with mismatched ruid only is also refused.
+        proc::set_test_peer_proc(1, 2, peer_task, Some(proc::Cred { euid: 501, ruid: 501, ..proc::Cred::default() }));
+        unsafe {
+            (*proc::cred()).euid = 501;
+            (*proc::cred()).ruid = 0;
+        }
+        assert!(!task_name_allowed(peer_task, 2));
+
+        // Non-root with matching euid and ruid is allowed.
+        unsafe {
+            (*proc::cred()).euid = 501;
+            (*proc::cred()).ruid = 501;
+        }
+        assert!(task_name_allowed(peer_task, 2));
+
+        // Root (euid 0) is allowed for any target.
+        proc::set_test_peer_proc(1, 2, peer_task, Some(proc::Cred::default()));
+        unsafe {
+            (*proc::cred()).euid = 0;
+            (*proc::cred()).ruid = 501;
+        }
+        assert!(task_name_allowed(peer_task, 2));
+
+        // Restore global test state.
+        proc::set_test_peer_proc(1, 0, -1, None);
+        unsafe {
+            *proc::cred() = saved_cred;
+            *crate::g_exe_path.get() = saved_exe;
+        }
+        ipc::task_destroy(peer_task, 2);
     }
 }

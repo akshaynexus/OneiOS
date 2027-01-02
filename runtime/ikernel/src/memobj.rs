@@ -3636,7 +3636,7 @@ pub fn map_entry(
     }
     let mut addr = *addr_io;
     // Reserve the range like an anonymous allocation, then put the object there.
-    let kr = vm::map_anon(&mut addr, len, mask, flags, PROT_NONE);
+    let kr = vm::map_placeholder(&mut addr, len, mask, flags, PROT_NONE);
     if kr != 0 {
         // SAFETY: our fd.
         unsafe { libc::close(fd) };
@@ -3906,7 +3906,7 @@ pub fn remap(
         *max = dst_max;
         return 0;
     }
-    let kr = vm::map_anon(&mut addr, len, mask, flags, PROT_NONE);
+    let kr = vm::map_placeholder(&mut addr, len, mask, flags, PROT_NONE);
     if kr != 0 {
         return kr;
     }

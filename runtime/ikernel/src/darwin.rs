@@ -590,8 +590,10 @@ pub fn set_guest_flags(host_path: Option<&CStr>, fd: c_int, flags: u32, follow: 
         return 0;
     }
     let macos = g_macos_ssv.load(Ordering::Relaxed);
+    let tracks_docs = macos || crate::identity::ios();
     let mut document = 0u32;
-    if macos && (flags & UF_TRACKED_) != 0 {
+    let mut created = false;
+    if tracks_docs && (flags & UF_TRACKED_) != 0 {
         let mut before = 0u32;
         let e = read_guest_flags(host_path, fd, follow, &mut before, Some(&mut document));
         if e != 0 {
@@ -599,7 +601,10 @@ pub fn set_guest_flags(host_path: Option<&CStr>, fd: c_int, flags: u32, follow: 
         }
         if document == 0 {
             match new_document_id() {
-                Ok(id) => document = id,
+                Ok(id) => {
+                    document = id;
+                    created = true;
+                }
                 Err(e) => return e,
             }
         } else if flags == before {
@@ -610,7 +615,11 @@ pub fn set_guest_flags(host_path: Option<&CStr>, fd: c_int, flags: u32, follow: 
         removex(host_path, fd, follow, kFlagsAttr);
         return 0;
     }
-    write_flags(host_path, fd, follow, FileFlags { flags, id: document })
+    let e = write_flags(host_path, fd, follow, FileFlags { flags, id: document });
+    if e == 0 && created {
+        crate::bsd_fs::post_document_event(host_path, fd, 0, st.st_ino, document);
+    }
+    e
 }
 
 /// True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.

@@ -2033,7 +2033,13 @@ pub fn net_route_write(fd: c_int, buf: u64, len: usize) -> Sys {
         packet[24..28].fill(0);
     }
     // The reply can be larger than the request.
-    let n = unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+    let n = loop {
+        let r =
+            unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+        if r >= 0 || errno() != libc::EINTR {
+            break r;
+        }
+    };
     if n < 0 {
         Sys::fail(d::err(errno()))
     } else {
@@ -2125,7 +2131,13 @@ pub fn connection_info(fd: c_int, arg: u64) -> Sys {
             return Sys::fail(d::err(errno()));
         }
         let mut pending = libc::pollfd { fd, events: 0, revents: 0 };
-        if libc::poll(&mut pending, 1, 0) < 0 {
+        let polled = loop {
+            let r = libc::poll(&mut pending, 1, 0);
+            if r >= 0 || errno() != libc::EINTR {
+                break r;
+            }
+        };
+        if polled < 0 {
             return Sys::fail(d::err(errno()));
         }
         if pending.revents & libc::POLLERR != 0 {

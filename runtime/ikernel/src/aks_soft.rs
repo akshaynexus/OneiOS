@@ -11,8 +11,6 @@ use p256::elliptic_curve::sec1::ToSec1Point as P256ToSec1Point;
 use p256::elliptic_curve::Generate as P256Generate;
 use p256::{PublicKey as P256PublicKey, SecretKey as P256SecretKey};
 use p384::ecdsa::SigningKey as P384SigningKey;
-use p384::elliptic_curve::sec1::ToSec1Point as P384ToSec1Point;
-use p384::elliptic_curve::Generate as P384Generate;
 use p384::{PublicKey as P384PublicKey, SecretKey as P384SecretKey};
 use sha2::{Digest, Sha256};
 
@@ -409,7 +407,7 @@ fn parse_der(input: &[u8]) -> Option<Der> {
 }
 
 fn parse_one(input: &[u8]) -> Option<Der> {
-    let (tag, body, used) = read_tlv(input)?;
+    let (tag, _body, used) = read_tlv(input)?;
     if used != input.len() {
         return None;
     }
@@ -604,7 +602,9 @@ fn check_acl(ed: Option<&Der>, op: Option<&str>) -> i32 {
     if op_entries == 0 {
         return if has_prp { K_POLICY_ERROR } else { K_SUCCESS };
     }
-    let Some(op) = op else { return K_SUCCESS };
+    if op.is_none() {
+        return K_SUCCESS;
+    }
     let chosen = op_constraint.or(dacl_constraint);
     match chosen {
         Some(Der::Bool(true)) => K_SUCCESS,
@@ -1157,7 +1157,7 @@ pub fn ref_key_method(input: &[u8]) -> Result<Vec<u8>, i32> {
         }
         "oska" => {
             let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
-            let rk = parse_ref_key_blob(rk_der)?;
+            let _rk = parse_ref_key_blob(rk_der)?;
             // A software attestation envelope with the RK public key so callers can continue;
             // Apple's server-side BAA verification still depends on the enclosed key and chain.
             let rk_dict = der_dict(rk_der).ok_or(K_DECODE_ERROR)?;

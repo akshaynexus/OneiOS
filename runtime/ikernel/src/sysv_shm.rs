@@ -191,14 +191,14 @@ fn now() -> i64 {
 struct Caller {
     uid: u32,
     gid: u32,
+    cred: proc::Cred,
     pid: i32,
 }
 
 impl Caller {
     fn current() -> Self {
-        // SAFETY: read this task's credential before taking the shared lock.
-        let c = unsafe { &*proc::cred() };
-        Self { uid: c.euid, gid: c.egid, pid: proc::self_pid() }
+        let cred = proc::cred_copy();
+        Self { uid: cred.euid, gid: cred.egid, cred, pid: proc::self_pid() }
     }
     fn owner(self, info: &Info) -> bool {
         self.uid == 0 || self.uid == info.uid || self.uid == info.creator
@@ -209,7 +209,7 @@ impl Caller {
         }
         let shift = if self.owner(info) {
             6
-        } else if self.gid == info.gid || self.gid == info.group {
+        } else if self.cred.in_group(info.gid) || self.cred.in_group(info.group) {
             3
         } else {
             0
@@ -520,9 +520,21 @@ mod tests {
             assert_eq!(control(id, 1, p), Sys::ok(0));
             let info = stat(id, p);
             assert_eq!(info.mode, 0o640);
-            let other = Caller { uid: info.uid + 1, gid: info.gid, pid: 7 };
+            let other = Caller {
+                uid: info.uid + 1,
+                gid: info.gid,
+                cred: proc::Cred { euid: info.uid + 1, egid: info.gid, ..proc::Cred::default() },
+                pid: 7,
+            };
             assert!(other.permitted(&info, 4));
             assert!(!other.permitted(&info, 6));
+            // Supplementary group matches info.gid (2478e71b).
+            let mut supp_cred =
+                proc::Cred { euid: info.uid + 1, egid: info.gid + 99, ngroups: 1, ..proc::Cred::default() };
+            supp_cred.groups[0] = info.gid;
+            let supp = Caller { uid: supp_cred.euid, gid: supp_cred.egid, cred: supp_cred, pid: 8 };
+            assert!(supp.permitted(&info, 4));
+            assert!(!supp.permitted(&info, 6));
             assert_eq!(control(id, 0, 0), Sys::ok(0));
             let next = get(7, 1, CREATE | 0o600).v0 as i32;
             assert_ne!(next, id);

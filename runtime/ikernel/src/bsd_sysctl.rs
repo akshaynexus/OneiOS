@@ -153,7 +153,7 @@ pub(crate) fn set_boot_jailbreak(enabled: bool) {
 
 static kEntries: &[Entry] = &[
     e!("kern.ostype", [1, 1], || str(c"Darwin")),
-    e!("kern.osrelease", [1, 2], || str(c"27.2.0")),
+    e!("kern.osrelease", [1, 2], || str(identity::os_release())),
     e!("kern.osrevision", [1, 3], || i32(199506)),
     e!("kern.version", [1, 4], || {
         str(if loader::is_macos() {
@@ -340,6 +340,8 @@ static kEntries: &[Entry] = &[
     e!("security.mac.amfi.developer_mode_status", [0], || i32(1)),
     e!("kern.oneios_jailbreak", [0], || i32(i64::from(BOOT_JAILBREAK.load(Ordering::Acquire)))),
     e!("security.mac.sandbox.sentinel", [0], || str(c".sb-00000000")),
+    // getdomainname(3) reads KERN_NISDOMAINNAME. No NIS domain is configured.
+    e!("kern.nisdomainname", [1, 22], || str(c"")),
 ];
 const kCount: c_int = kEntries.len() as c_int;
 const kSyntheticBase: c_int = 0x1000; // OIDs {kSyntheticBase + index}
@@ -380,8 +382,8 @@ fn by_oid(oid: &[c_int]) -> Option<usize> {
 
 fn table_request(e: &Entry, a: &[u64]) -> Sys {
     if a[4] != 0 {
-        // XNU hvg_sysctl.c registers this integer without CTLFLAG_WR. Boot policy is read-only.
-        return if matches!(e.name, "kern.hv_vmm_present" | "kern.oneios_jailbreak") {
+        // XNU hvg_sysctl.c registers this integer without CTLFLAG_WR. Boot policy and NIS domain are read-only.
+        return if matches!(e.name, "kern.hv_vmm_present" | "kern.oneios_jailbreak" | "kern.nisdomainname") {
             Sys::fail(d::EPERM_)
         } else {
             Sys::ok(0)
@@ -465,10 +467,111 @@ struct Dyn {
 const kDynBase: c_int = 0x2000; // OIDs {kDynBase + index} for these
 const kIfCountName: &[u8] = b"net.link.generic.system.ifcount";
 const kIfCountOid: [c_int; 5] = [4, 18, 0, 1, 1]; // Darwin net/if_mib.h
-const kResolve4Oid: c_int = 0x1fff; // net.idroid.resolve4 (bypassing g_dyn)
-const kResolve4Name: &[u8] = b"net.idroid.resolve4";
+const kPanelVisibleWaitOid: c_int = 0x1ff4; // kern.idroid.panel_visible.wait (bypassing g_dyn)
+const kPanelVisibleOid: c_int = 0x1ff5; // kern.idroid.panel_visible (bypassing g_dyn)
+const kResolve6Oid: c_int = 0x1ff6; // net.idroid.resolve6 (bypassing g_dyn)
 const kDns4Oid: c_int = 0x1ffa; // net.idroid.dns4 (bypassing g_dyn)
+const kGradeCpuTypeOid: c_int = 0x1ffc; // kern.grade_cputype (bypassing g_dyn)
+const kResolve4Oid: c_int = 0x1fff; // net.idroid.resolve4 (bypassing g_dyn)
+const kPanelVisibleName: &[u8] = b"kern.idroid.panel_visible";
+const kPanelVisibleWaitName: &[u8] = b"kern.idroid.panel_visible.wait";
+const kResolve4Name: &[u8] = b"net.idroid.resolve4";
+const kResolve6Name: &[u8] = b"net.idroid.resolve6";
 const kDns4Name: &[u8] = b"net.idroid.dns4";
+const kGradeCpuTypeName: &[u8] = b"kern.grade_cputype";
+
+fn grade_cputype(oldp: u64, oldlenp: u64, newp: u64, newlen: u64) -> Sys {
+    if newp == 0 || newlen < 8 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let mut pair = [0i32; 2];
+    if !copy_in(pair.as_mut_ptr().cast(), newp, 8) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let subtype = pair[1] & 0x00ff_ffff;
+    let grade: i32 = if pair[0] == 0x0100_000c {
+        match subtype {
+            0 | 1 => 1, // arm64, arm64v8
+            2 => 2,     // arm64e
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    if oldlenp == 0 {
+        return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
+    }
+    let bytes = grade.to_ne_bytes();
+    read_blob(bytes.as_ptr().cast(), 4, oldp, oldlenp)
+}
+
+fn panel_visible_value(a: &[u64], blocking_wait: bool, th: *mut crate::signals::ThreadHost) -> Sys {
+    if !blocking_wait {
+        if a[4] != 0 {
+            return Sys::fail(d::EPERM_);
+        }
+        let v: u32 = u32::from(proc::panel_visible().0);
+        if a[3] == 0 {
+            return if a[2] != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
+        }
+        if a[2] == 0 {
+            return if copy_out_val(a[3], &4u64) { Sys::ok(0) } else { Sys::fail(d::EFAULT_) };
+        }
+        let mut cap = 0u64;
+        if !copy_in(core::ptr::from_mut(&mut cap).cast(), a[3], 8) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if cap < 4 {
+            return Sys::fail(if copy_out_val(a[3], &4u64) { d::ENOMEM_ } else { d::EFAULT_ });
+        }
+        if !copy_out_val(a[2], &v) || !copy_out_val(a[3], &4u64) {
+            return Sys::fail(d::EFAULT_);
+        }
+        return Sys::ok(0);
+    }
+    let mut seen_gen = 0u32;
+    let mut timeout_ms = -1i32;
+    if a[4] != 0 {
+        if a[5] == 4 {
+            if !copy_in(core::ptr::from_mut(&mut seen_gen).cast(), a[4], 4) {
+                return Sys::fail(d::EFAULT_);
+            }
+        } else if a[5] == 8 {
+            let mut req = [0u32; 2];
+            if !copy_in(req.as_mut_ptr().cast(), a[4], 8) {
+                return Sys::fail(d::EFAULT_);
+            }
+            seen_gen = req[0];
+            timeout_ms = req[1] as i32;
+            if timeout_ms < -1 {
+                return Sys::fail(d::EINVAL_);
+            }
+        } else {
+            return Sys::fail(d::EINVAL_);
+        }
+    }
+    let Some((vis, gen)) = proc::wait_panel_visible(seen_gen, timeout_ms, th) else {
+        return Sys::fail(d::EAGAIN_);
+    };
+    let st: [u32; 2] = [gen, u32::from(vis)];
+    if a[3] == 0 {
+        return if a[2] != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
+    }
+    if a[2] == 0 {
+        return if copy_out_val(a[3], &8u64) { Sys::ok(0) } else { Sys::fail(d::EFAULT_) };
+    }
+    let mut cap = 0u64;
+    if !copy_in(core::ptr::from_mut(&mut cap).cast(), a[3], 8) {
+        return Sys::fail(d::EFAULT_);
+    }
+    if cap < 8 {
+        return Sys::fail(if copy_out_val(a[3], &8u64) { d::ENOMEM_ } else { d::EFAULT_ });
+    }
+    if !copy_out(a[2], st.as_ptr().cast(), 8) || !copy_out_val(a[3], &8u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
 static g_dyn: Global<[Dyn; 64]> = Global::new([Dyn { name: [0; 96], val: [0; 256], len: 0, set: false }; 64]);
 static g_ndyn: Global<c_int> = Global::new(0);
 
@@ -737,7 +840,7 @@ fn kern_procargs2(pid: i32, oldp: u64, oldlenp: u64, newp: u64) -> Sys {
 }
 
 /// sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
-pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
+pub fn sysctl(c: &mut Ctx, a: &[u64]) -> Sys {
     let mut mib = [0i32; 12];
     let n = a[1] as u32;
     if n as usize > mib.len() {
@@ -773,8 +876,20 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         if nm == kResolve4Name {
             return reply(&[kResolve4Oid]);
         }
+        if nm == kResolve6Name {
+            return reply(&[kResolve6Oid]);
+        }
         if nm == kDns4Name {
             return reply(&[kDns4Oid]);
+        }
+        if nm == kPanelVisibleName {
+            return reply(&[kPanelVisibleOid]);
+        }
+        if nm == kPanelVisibleWaitName {
+            return reply(&[kPanelVisibleWaitOid]);
+        }
+        if nm == kGradeCpuTypeName && identity::older() {
+            return reply(&[kGradeCpuTypeOid]);
         }
         let e = by_name(nm);
         ilog!(kTrap, "  name2oid %.*s", nl as c_int, nmp);
@@ -796,8 +911,20 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
     if n == 1 && name(0) == kResolve4Oid {
         return resolve4(a);
     }
+    if n == 1 && name(0) == kResolve6Oid {
+        return crate::bsd_net::resolve6(a);
+    }
     if n == 1 && name(0) == kDns4Oid {
         return dns4(a);
+    }
+    if n == 1 && name(0) == kPanelVisibleOid {
+        return panel_visible_value(a, false, c.th);
+    }
+    if n == 1 && name(0) == kPanelVisibleWaitOid {
+        return panel_visible_value(a, true, c.th);
+    }
+    if n == 1 && name(0) == kGradeCpuTypeOid && identity::older() {
+        return grade_cputype(a[2], a[3], a[4], a[5]);
     }
     if n == 1 && name(0) >= kDynBase && name(0) < kDynBase + *ndyn() {
         let dv = &mut dyns()[(name(0) - kDynBase) as usize];
@@ -847,7 +974,7 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
 }
 
 /// sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
-pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
+pub fn sysctlbyname(c: &mut Ctx, a: &[u64]) -> Sys {
     let mut buf = [0u8; 256];
     let nm = match copy_name(&mut buf, a[0], a[1], d::ENAMETOOLONG_) {
         Ok(s) => s,
@@ -860,12 +987,28 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
     if nm == kResolve4Name {
         return resolve4(a);
     }
+    if nm == kResolve6Name {
+        return crate::bsd_net::resolve6(a);
+    }
     if nm == kDns4Name {
         return dns4(a);
+    }
+    if nm == kPanelVisibleName {
+        return panel_visible_value(a, false, c.th);
+    }
+    if nm == kPanelVisibleWaitName {
+        return panel_visible_value(a, true, c.th);
+    }
+    if nm == kGradeCpuTypeName && identity::older() {
+        return grade_cputype(a[2], a[3], a[4], a[5]);
     }
     let Some(e) = by_name(nm) else {
         let mut dv = dyn_find(nm);
         if a[4] != 0 && a[1] < 96 {
+            if dv.is_none() && *ndyn() >= 64 {
+                ilog!(kMissing, "sysctlbyname %.*s set (table full)", a[1] as c_int, nmp);
+                return Sys::ok(0);
+            }
             let (bytes, len) = match dyn_input(a) {
                 Ok(v) => v,
                 Err(e) => return e,
@@ -1205,5 +1348,48 @@ mod tests {
                 assert_eq!(by_oid(&[e.oid[0], e.oid[1]]), linear, "oid mismatch for {}", e.name);
             }
         }
+    }
+
+    #[test]
+    fn nisdomainname_is_empty_and_read_only_and_panel_visible_wakes_waiters() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        proc::init_first(1);
+        let page = vm::test_guest_page();
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+
+        // kern.nisdomainname by name and MIB [1, 22] reads "" and refuses writes with EPERM.
+        let nm = b"kern.nisdomainname";
+        assert!(copy_out(page, nm.as_ptr().cast(), nm.len()));
+        assert!(copy_out_val(page + 64, &32u64));
+        assert_eq!(sysctlbyname(&mut ctx, &[page, nm.len() as u64, page + 128, page + 64, 0, 0]), Sys::ok(0));
+        let mut out_len = 0u64;
+        assert!(copy_in((&raw mut out_len).cast(), page + 64, 8));
+        assert_eq!(out_len, 1);
+        assert_eq!(sysctlbyname(&mut ctx, &[page, nm.len() as u64, 0, 0, page + 128, 1]), Sys::fail(d::EPERM_));
+        let mib = [1i32, 22i32];
+        assert!(copy_out(page + 32, mib.as_ptr().cast(), 8));
+        assert_eq!(sysctl(&mut ctx, &[page + 32, 2, 0, 0, page + 128, 1]), Sys::fail(d::EPERM_));
+
+        // kern.idroid.panel_visible reads 1 initially, rejects writes, and .wait wakes on change.
+        let pv = b"kern.idroid.panel_visible";
+        assert!(copy_out(page, pv.as_ptr().cast(), pv.len()));
+        assert!(copy_out_val(page + 64, &4u64));
+        assert_eq!(sysctlbyname(&mut ctx, &[page, pv.len() as u64, page + 128, page + 64, 0, 0]), Sys::ok(0));
+        let mut val = 0u32;
+        assert!(copy_in((&raw mut val).cast(), page + 128, 4));
+        assert_eq!(val, 1);
+        assert_eq!(sysctlbyname(&mut ctx, &[page, pv.len() as u64, 0, 0, page + 128, 4]), Sys::fail(d::EPERM_));
+
+        let (vis0, gen0) = proc::panel_visible();
+        assert_eq!((vis0, gen0), (true, 1));
+        assert_eq!(proc::wait_panel_visible(gen0, 0, core::ptr::null_mut()), None);
+        let h = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            proc::set_panel_visible(false);
+        });
+        assert_eq!(proc::wait_panel_visible(gen0, 1000, core::ptr::null_mut()), Some((false, gen0 + 1)));
+        h.join().unwrap();
+        proc::set_panel_visible(true);
     }
 }

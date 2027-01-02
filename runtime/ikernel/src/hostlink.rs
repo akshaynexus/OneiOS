@@ -116,6 +116,9 @@ pub const kAmbientLight: Sensor = 6;
 pub const kCompassMotion: Sensor = 7;
 pub const kSensors: c_int = 7;
 
+/// Flags carried in Input::b for input::kDeviceMotion ('IDDM' trailing u32).
+pub const kDeviceMotionStationary: u32 = 1 << 0;
+
 /// Input::Kind (an unscoped enum of struct Input's): `input::kTouch` is C++'s `Input::kTouch`.
 pub mod input {
     pub type Kind = u32;
@@ -209,11 +212,15 @@ struct PanelState {
 /// services itself, backboardd has the panel link. Each is 0 until it is set, then the interval with kRateSet.
 struct SensorRates {
     changed: AtomicU32,
+    motion_rate_epoch: AtomicU32,
     us: [AtomicU64; kSensors as usize + 1],
 }
 const kRateSet: u64 = 1 << 32;
-static g_own_rates: SensorRates =
-    SensorRates { changed: AtomicU32::new(0), us: [const { AtomicU64::new(0) }; kSensors as usize + 1] };
+static g_own_rates: SensorRates = SensorRates {
+    changed: AtomicU32::new(0),
+    motion_rate_epoch: AtomicU32::new(0),
+    us: [const { AtomicU64::new(0) }; kSensors as usize + 1],
+};
 static g_shared_rates: AtomicPtr<SensorRates> = AtomicPtr::new(ptr::null_mut());
 
 fn sensor_rates() -> &'static SensorRates {
@@ -278,6 +285,77 @@ unsafe fn start_detached(main: extern "C" fn(*mut c_void) -> *mut c_void, arg: *
     };
     libc::pthread_attr_destroy(attr.as_mut_ptr());
     result
+}
+
+const kControlSendTimeoutUs: i64 = 2_000_000;
+
+fn monotonic_us() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: plain clock_gettime into a local timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return -1;
+    }
+    (ts.tv_sec as i64).saturating_mul(1_000_000).saturating_add((ts.tv_nsec / 1000) as i64)
+}
+
+fn remaining_ms(deadline_us: i64) -> c_int {
+    let now = monotonic_us();
+    if now < 0 || now >= deadline_us {
+        return 0;
+    }
+    let left_us = deadline_us - now;
+    let ms = left_us.saturating_add(999) / 1000;
+    ms.min(c_int::MAX as i64) as c_int
+}
+
+/// Writes all `n` bytes over a stream socket within one shared CLOCK_MONOTONIC budget using
+/// MSG_DONTWAIT + poll(POLLOUT) so EINTR, short writes, and slow readers never reset or extend
+/// the deadline, without mutating SO_SNDTIMEO.
+pub(crate) unsafe fn write_all_deadline(fd: c_int, p: *const u8, mut n: usize, timeout_us: i64) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let now = monotonic_us();
+    if now < 0 || timeout_us <= 0 {
+        set_errno(libc::EAGAIN);
+        return false;
+    }
+    let deadline_us = now.saturating_add(timeout_us);
+    let mut b = p;
+    while n > 0 {
+        if remaining_ms(deadline_us) <= 0 {
+            set_errno(libc::EAGAIN);
+            return false;
+        }
+        let w = libc::send(fd, b.cast(), n, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT);
+        if w > 0 {
+            b = b.add(w as usize);
+            n -= w as usize;
+            continue;
+        }
+        if w == 0 {
+            return false;
+        }
+        let e = errno();
+        if e != libc::EINTR && e != libc::EAGAIN && e != libc::EWOULDBLOCK {
+            return false;
+        }
+        let wait_ms = remaining_ms(deadline_us);
+        if wait_ms <= 0 {
+            set_errno(libc::EAGAIN);
+            return false;
+        }
+        let mut pf = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let pr = libc::poll(&mut pf, 1, wait_ms);
+        if pr < 0 && errno() != libc::EINTR {
+            return false;
+        }
+        if pr == 0 {
+            set_errno(libc::EAGAIN);
+            return false;
+        }
+    }
+    true
 }
 
 unsafe fn write_all(fd: c_int, p: *const u8, mut n: usize) -> bool {
@@ -392,6 +470,7 @@ unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
                 for i in 0..6 {
                     input.motion[4 + i] = f32::from_ne_bytes(rest[i * 4..i * 4 + 4].try_into().unwrap());
                 }
+                input.b = u32::from_ne_bytes(rest[24..28].try_into().unwrap());
                 input.time_ns = at;
             } else if magic == kCompassMotionMagic {
                 let mut rest = [0u8; 60];
@@ -505,8 +584,11 @@ fn scan(out: &mut Vec<u8>, width: &mut u32, height: &mut u32) -> u64 {
     let mut d = out.as_mut_ptr();
     const kPrime: u64 = 0x100000001b3;
     let mut h0: u64 = 0xcbf29ce484222325 ^ (((p.width as u64) << 32) | (p.height as u64));
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut h1: u64 = 0x9e3779b97f4a7c15 ^ h0;
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut h2: u64 = 0xbf58476d1ce4e5b9 ^ h1;
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     let mut h3: u64 = 0x94d049bb133111eb ^ h2;
     // SAFETY: p.pixels is valid between lock() and unlock() for p.height rows of p.bytes_per_row;
     // out has length p.width * p.height * 4.
@@ -596,16 +678,27 @@ fn scan(out: &mut Vec<u8>, width: &mut u32, height: &mut u32) -> u64 {
     }
 }
 
-/// A sensor whose rate is not the one sent last, and its rate.
-fn find_sensor_changed(sent: &[u32; kSensors as usize + 1]) -> Option<(usize, u32)> {
-    let us = |s: usize| sensor_rates().us[s].load(Ordering::Acquire) as u32;
-    (1..=kSensors as usize).map(|s| (s, us(s))).find(|&(s, us)| sent[s] != us)
+/// A sensor whose rate is not the one sent last, and its target rate (plus motion epoch).
+fn find_sensor_changed(sent: &[u32; kSensors as usize + 1], sent_motion_epoch: u32) -> Option<(usize, u32, u32)> {
+    let rates = sensor_rates();
+    let dm = kDeviceMotion as usize;
+    let motion_epoch = rates.motion_rate_epoch.load(Ordering::Acquire);
+    if sent[dm] != 0 && sent_motion_epoch != motion_epoch {
+        return Some((dm, rates.us[dm].load(Ordering::Acquire) as u32, motion_epoch));
+    }
+    let us = |s: usize| rates.us[s].load(Ordering::Acquire) as u32;
+    (1..=kSensors as usize).map(|s| (s, us(s))).find(|&(s, u)| sent[s] != u).map(|(s, u)| (s, u, motion_epoch))
 }
 
 /// One client, on a thread of its own: it gets the picture as it is now, then every change of
 /// it. Each client's input goes to the one sink.
+static g_panel_clients: AtomicU32 = AtomicU32::new(0);
+
 extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
     unsafe {
+        if g_panel_clients.fetch_add(1, Ordering::AcqRel) == 0 {
+            crate::proc::set_panel_visible(true);
+        }
         let mut client = PanelClient { fd: arg as isize as c_int, gone: false, host_shown: true, wants_color: false };
         let fd = client.fd;
         let one: c_int = 1;
@@ -628,6 +721,7 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
         let mut scanned_at = 0u64;
         let mut sent_power: c_int = -1;
         let mut sent_sensor_us = [0u32; kSensors as usize + 1]; // a new client samples nothing
+        let mut sent_motion_epoch = sensor_rates().motion_rate_epoch.load(Ordering::Acquire);
         let mut sent_color = 0u32;
         loop {
             let mut hdr = [0u32; 4];
@@ -636,7 +730,7 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             while !client.gone
                 && (*g_panel.get()).changes == seen
                 && sent_power == c_int::from(brightness::display_power_mode())
-                && find_sensor_changed(&sent_sensor_us).is_none()
+                && find_sensor_changed(&sent_sensor_us, sent_motion_epoch).is_none()
                 && !(client.wants_color && sent_color != (*g_panel.get()).color_seq)
             {
                 libc::pthread_cond_wait(g_cond.get(), g_lock.get());
@@ -644,7 +738,8 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             let gone = client.gone;
             let cur_power = brightness::display_power_mode();
             let power_changed = !gone && sent_power != c_int::from(cur_power);
-            let sensor = if gone || power_changed { None } else { find_sensor_changed(&sent_sensor_us) };
+            let sensor =
+                if gone || power_changed { None } else { find_sensor_changed(&sent_sensor_us, sent_motion_epoch) };
             let color_changed = !gone
                 && !power_changed
                 && sensor.is_none()
@@ -653,11 +748,25 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             if power_changed {
                 sent_power = c_int::from(cur_power);
                 hdr = power_header(cur_power, g_refresh_hz.load(Ordering::Relaxed) as u32);
-            } else if let Some((sensor, us)) = sensor {
-                sent_sensor_us[sensor] = us;
+            } else if let Some((sensor, target_us, motion_epoch)) = sensor {
+                let mut wire_us = target_us;
+                if sensor == kDeviceMotion as usize
+                    && sent_sensor_us[sensor] != 0
+                    && sent_sensor_us[sensor] == target_us
+                    && sent_motion_epoch != motion_epoch
+                {
+                    // DeviceMotion changed away from this non-zero rate and coalesced back to the same
+                    // rate, clearing kernel stationary retention. Emit 0 first so the host exits
+                    // stationary sleep before re-enabling.
+                    wire_us = 0;
+                }
+                if sensor == kDeviceMotion as usize {
+                    sent_motion_epoch = motion_epoch;
+                }
+                sent_sensor_us[sensor] = wire_us;
                 hdr[0] = kSensorRateMagic;
                 hdr[1] = sensor as u32;
-                hdr[2] = us;
+                hdr[2] = wire_us;
             } else if color_changed {
                 sent_color = (*g_panel.get()).color_seq;
                 hdr[0] = kColorMatrixMagic;
@@ -718,6 +827,9 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             libc::pthread_join(reader.assume_init(), ptr::null_mut());
         }
         libc::close(fd);
+        if g_panel_clients.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::proc::set_panel_visible(false);
+        }
     }
     ptr::null_mut()
 }
@@ -1817,7 +1929,14 @@ impl TorchSession {
                 on: op,
                 level: if op == torch::kRequestOn { level } else { 0.0 },
             };
-            if !unsafe { write_all(self.client, ptr::from_ref(&req).cast(), size_of::<torch::Request>()) } {
+            if !unsafe {
+                write_all_deadline(
+                    self.client,
+                    ptr::from_ref(&req).cast(),
+                    size_of::<torch::Request>(),
+                    kControlSendTimeoutUs,
+                )
+            } {
                 self.drop_client();
                 return;
             }
@@ -1868,14 +1987,6 @@ impl TorchSession {
                         ) == 0
                             && peer.uid == self.uid
                         {
-                            let tv = libc::timeval { tv_sec: 2, tv_usec: 0 };
-                            libc::setsockopt(
-                                fd,
-                                libc::SOL_SOCKET,
-                                libc::SO_SNDTIMEO,
-                                ptr::from_ref(&tv).cast(),
-                                size_of::<libc::timeval>() as libc::socklen_t,
-                            );
                             if self.client >= 0 {
                                 libc::close(self.client);
                             }
@@ -2018,7 +2129,11 @@ pub fn sensor_interval(sensor: Sensor, us: u32) {
     }
     let rates = sensor_rates();
     let old = rates.us[sensor as usize].swap(kRateSet | u64::from(us), Ordering::AcqRel);
-    if old as u32 != us {
+    let prev = old as u32;
+    if sensor == kDeviceMotion && prev != 0 && prev != us {
+        rates.motion_rate_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    if prev != us {
         shm::wake_all(&rates.changed);
     }
 }
@@ -2214,7 +2329,7 @@ mod tests {
         init();
         assert_eq!(sensor_interval_of(kCompassMotion), None);
         let mut sent = [0u32; kSensors as usize + 1];
-        assert_eq!(find_sensor_changed(&sent), None);
+        assert_eq!(find_sensor_changed(&sent, 0), None);
         let seen = sensor_rates().changed.load(Ordering::Relaxed);
         // SAFETY: the child only sets a rate, with atomics and a futex, and leaves.
         unsafe {
@@ -2228,9 +2343,9 @@ mod tests {
             assert_eq!(status, 0);
         }
         assert_ne!(sensor_rates().changed.load(Ordering::Relaxed), seen, "the panel link is told");
-        assert_eq!(find_sensor_changed(&sent), Some((kCompassMotion as usize, 16_667)));
+        assert_eq!(find_sensor_changed(&sent, 0), Some((kCompassMotion as usize, 16_667, 0)));
         sent[kCompassMotion as usize] = 16_667;
-        assert_eq!(find_sensor_changed(&sent), None);
+        assert_eq!(find_sensor_changed(&sent, 0), None);
         sensor_interval(kCompassMotion, 0);
         assert_eq!(sensor_interval_of(kCompassMotion), Some(0));
         g_shared_rates.store(old, Ordering::Relaxed);
@@ -2356,9 +2471,9 @@ mod tests {
         sensor_interval(kAmbientLight, 100_000);
         assert_eq!(sensor_interval_of(kAmbientLight), Some(100_000));
         let mut sent = [0u32; kSensors as usize + 1];
-        assert_eq!(find_sensor_changed(&sent), Some((kAmbientLight as usize, 100_000)));
+        assert_eq!(find_sensor_changed(&sent, 0), Some((kAmbientLight as usize, 100_000, 0)));
         sent[kAmbientLight as usize] = 100_000;
-        assert_eq!(find_sensor_changed(&sent), None);
+        assert_eq!(find_sensor_changed(&sent, 0), None);
         sensor_interval(kAmbientLight, 0);
         assert_eq!(sensor_interval_of(kAmbientLight), Some(0));
         g_shared_rates.store(old, Ordering::Relaxed);
@@ -2538,6 +2653,9 @@ mod tests {
     }
     #[test]
     fn torch_session_partial_and_invalid_status() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        torch::init();
         let mut pair = [0 as c_int; 2];
         assert_eq!(
             unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) },

@@ -109,6 +109,7 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
         let timeout_ns = i128::from(to.sec) * 1_000_000_000 + i128::from(to.nsec);
         let mut start_ns: i128 = -1;
         lcmd = if cmd == 10 { F_SETLK64 } else { F_OFD_SETLK };
+        let th = crate::signals::current_thread();
         loop {
             // SAFETY: fcntl with a live flock64.
             if unsafe { libc::fcntl(fd, lcmd, &mut lf as *mut libc::flock64) } == 0 {
@@ -130,11 +131,20 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
             if left <= 0 {
                 return Sys::fail(d::ETIMEDOUT_);
             }
+            if crate::signals::thread_ending() || (!th.is_null() && crate::signals::guest_signal_has_pending(th)) {
+                return Sys::fail(d::EINTR_);
+            }
             const POLL_NS: i128 = 5_000_000;
             let delay = libc::timespec { tv_sec: 0, tv_nsec: left.min(POLL_NS) as _ };
             // SAFETY: nanosleep reads the live timespec and takes no remainder.
-            if unsafe { libc::nanosleep(&delay, core::ptr::null_mut()) } < 0 && errno() != libc::EINTR {
-                return Sys::fail(d::err(errno()));
+            if unsafe { libc::nanosleep(&delay, core::ptr::null_mut()) } < 0 {
+                let err = errno();
+                if err != libc::EINTR {
+                    return Sys::fail(d::err(err));
+                }
+                if crate::signals::thread_ending() || (!th.is_null() && crate::signals::guest_signal_has_pending(th)) {
+                    return Sys::fail(d::EINTR_);
+                }
             }
         }
     }

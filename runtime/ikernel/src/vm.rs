@@ -496,10 +496,64 @@ pub fn page_allocated(addr: u64) -> bool {
     word.load(Ordering::Relaxed) & (1 << (p & 63)) != 0
 }
 
+// Blink's Oilpan cage asks for 32 GiB after Chromium's V8 partial sandbox (128 GiB+).
+// Keep one 16 GiB-aligned 32 GiB run free in [kHeapRangeHi, guest_hi()) while such a
+// sandbox is placed on macOS so the later Oilpan cage can still be reserved.
+const kMacSandbox: u64 = 128 << 30;
+const kMacOilpan: u64 = 32 << 30;
+const kMacOilpanAlign: u64 = 16 << 30;
+const kGuestHiMacFallback: u64 = 256 << 30;
+
+fn oilpan_run_free_locked() -> bool {
+    let hi = guest_hi();
+    if hi <= kHeapRangeHi {
+        return false;
+    }
+    let n = kMacOilpan / kPage;
+    let step = kMacOilpanAlign / kPage;
+    let from = (kHeapRangeHi - kGuestLo) / kPage;
+    let top = (hi - kGuestLo) / kPage;
+    let align_up = |p: u64| ((p + kGuestLo / kPage + step - 1) & !(step - 1)) - kGuestLo / kPage;
+    let mut p = align_up(from);
+    while p + n <= top {
+        let hit = first_used_in_range(p, n);
+        if hit == u64::MAX {
+            return true;
+        }
+        p = align_up(hit + 1);
+    }
+    false
+}
+
+fn keep_oilpan_after_claim_locked(p: u64, n: u64, had_oilpan: bool) -> bool {
+    if !had_oilpan || oilpan_run_free_locked() {
+        return true;
+    }
+    set_range(p, n, false);
+    false
+}
+
+/// True for a guest anonymous PROT_NONE non-heap reservation of 128 GiB or more on a
+/// macOS guest whose address space is at least 256 GiB: V8's partial sandbox.
+pub fn preserve_oilpan_reservation(len: u64, prot: c_int, heap: bool, anon: bool) -> bool {
+    crate::identity::mac()
+        && guest_hi() >= kGuestHiMacFallback
+        && anon
+        && !heap
+        && prot == libc::PROT_NONE
+        && round_up(len) >= kMacSandbox
+}
+
 /// Checks that the page-aligned [addr, addr + round_up(len)) is free and marks it used, under one hold of the
 /// allocator's lock, so no other thread's allocation can land there in between. False if any of it is used or
 /// outside the guest's range.
 pub fn claim_if_free(addr: u64, len: u64) -> bool {
+    claim_reservation(addr, len, false)
+}
+
+/// As `claim_if_free`; when `preserve_oilpan` is set and a 32 GiB Oilpan run was free in
+/// `[kHeapRangeHi, guest_hi())`, the claim is rolled back unless one remains.
+pub fn claim_reservation(addr: u64, len: u64, preserve_oilpan: bool) -> bool {
     let hi = guest_hi();
     if addr & (kPage - 1) != 0 || len > hi || !range_in_guest(addr, round_up(len)) {
         return false;
@@ -510,7 +564,11 @@ pub fn claim_if_free(addr: u64, len: u64) -> bool {
         if first_used_in_range(p, n) != u64::MAX {
             return false;
         }
+        let had_oilpan = preserve_oilpan && oilpan_run_free_locked();
         set_range(p, n, true);
+        if !keep_oilpan_after_claim_locked(p, n, had_oilpan) {
+            return false;
+        }
     }
     true
 }
@@ -520,15 +578,20 @@ pub fn claim_if_free(addr: u64, len: u64) -> bool {
 /// kAllocHint, align kPage.) The heap range is given last, once no other free range will do,
 /// whatever the hint: it is the heap-tagged allocations', which allocate_heap serves.
 pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
-    allocate_in(len, hint, align, kGuestLo, guest_hi(), true)
+    allocate_in(len, hint, align, kGuestLo, guest_hi(), true, false)
+}
+
+/// As `allocate`, with optional Oilpan reservation preservation for large anonymous PROT_NONE sandboxes.
+pub fn allocate_reservation(len: u64, hint: u64, align: u64, preserve_oilpan: bool) -> u64 {
+    allocate_in(len, hint, align, kGuestLo, guest_hi(), true, preserve_oilpan)
 }
 
 /// As allocate, for a heap-tagged request (malloc's, CoreServices', IOSurface's): the heap range first.
 pub fn allocate_heap(len: u64) -> u64 {
-    allocate_in(len, kHeapRangeLo, kPage, kGuestLo, guest_hi(), false)
+    allocate_in(len, kHeapRangeLo, kPage, kGuestLo, guest_hi(), false, false)
 }
 
-fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64, avoid_heap: bool) -> u64 {
+fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64, avoid_heap: bool, preserve_oilpan: bool) -> u64 {
     let align = align.max(kPage);
     if len == 0 || len > hi - lo || !align.is_power_of_two() || align >= hi {
         return 0;
@@ -536,6 +599,7 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64, avoid_heap: bo
     let n = round_up(len) / kPage;
     let step = align / kPage;
     let _g = Guard::new();
+    let had_oilpan = preserve_oilpan && oilpan_run_free_locked();
     // Align absolute guest pages, not offsets from the 4 GiB bitmap base.
     let align_up = |p: u64| ((p + kGuestLo / kPage + step - 1) & !(step - 1)) - kGuestLo / kPage;
     let search_any = |from: u64, to: u64| -> u64 {
@@ -624,6 +688,9 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64, avoid_heap: bo
     if r == u64::MAX {
         return 0;
     }
+    if !keep_oilpan_after_claim_locked((r - kGuestLo) / kPage, n, had_oilpan) {
+        return 0;
+    }
     if let Some(c) = cur {
         let end_p = (r - kGuestLo) / kPage + n;
         if end_p >= h && end_p <= pref_hi {
@@ -651,11 +718,17 @@ pub fn is_heap_tag(tag: u32) -> bool {
 /// mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 /// (ANYWHERE 0x1, PURGABLE 0x2, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int) -> c_int {
-    let result = map_region(addr_io, size, mask, flags, prot, None);
+    let result = map_region(addr_io, size, mask, flags, prot, None, true);
     if result == 0 && size > 0 && prot == (libc::PROT_READ | libc::PROT_WRITE) && flags & VM_FLAGS_PURGABLE == 0 {
         crate::regions::add(*addr_io, round_up(size), false);
     }
     result
+}
+
+/// As `map_anon`, but for an internal placeholder that a memory object or remap replaces.
+/// Placement stays the same; the Oilpan reservation guard does not apply.
+pub fn map_placeholder(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int) -> c_int {
+    map_region(addr_io, size, mask, flags, prot, None, false)
 }
 
 /// A whole host mapping that is to be moved to its guest address, or a kern_return_t.
@@ -672,29 +745,29 @@ pub fn map_prepared(
     prot: c_int,
     prepare: &mut dyn FnMut() -> Prepared,
 ) -> c_int {
-    map_region(addr_io, size, mask, flags, prot, Some(prepare))
+    map_region(addr_io, size, mask, flags, prot, Some(prepare), false)
 }
 
-fn allocate_macos_non_heap(len: u64, addr: u64, align: u64, hi: u64) -> u64 {
+fn allocate_macos_non_heap(len: u64, addr: u64, align: u64, hi: u64, preserve_oilpan: bool) -> u64 {
     let default_span = kDefaultRangeEnd - kGuestLo;
     let prefer_above_heap = (addr >= kHeapRangeHi && addr < hi) || len > default_span || align > default_span;
     if prefer_above_heap {
         let h1 = if addr >= kHeapRangeHi && addr < hi { addr } else { kHeapRangeHi };
-        let r = allocate_in(len, h1, align, kHeapRangeHi, hi, false);
+        let r = allocate_in(len, h1, align, kHeapRangeHi, hi, false, preserve_oilpan);
         if r != 0 {
             return r;
         }
         if len <= default_span && align <= default_span {
-            return allocate_in(len, kAllocHint, align, kGuestLo, kDefaultRangeEnd, true);
+            return allocate_in(len, kAllocHint, align, kGuestLo, kDefaultRangeEnd, true, preserve_oilpan);
         }
         0
     } else {
         let h1 = if addr >= kGuestLo && addr < kDefaultRangeEnd { addr } else { kAllocHint };
-        let r = allocate_in(len, h1, align, kGuestLo, kDefaultRangeEnd, true);
+        let r = allocate_in(len, h1, align, kGuestLo, kDefaultRangeEnd, true, preserve_oilpan);
         if r != 0 {
             return r;
         }
-        allocate_in(len, kHeapRangeHi, align, kHeapRangeHi, hi, false)
+        allocate_in(len, kHeapRangeHi, align, kHeapRangeHi, hi, false, preserve_oilpan)
     }
 }
 
@@ -710,6 +783,7 @@ fn map_region(
     flags: u32,
     prot: c_int,
     prepare: Option<&mut dyn FnMut() -> Prepared>,
+    guest_anon: bool,
 ) -> c_int {
     if size == 0 || size > u64::MAX - (kPage - 1) {
         return 4;
@@ -727,25 +801,26 @@ fn map_region(
     if (flags & 1) != 0 {
         // VM_FLAGS_ANYWHERE
         let heap = is_heap_tag(flags >> 24);
+        let preserve_oilpan = guest_anon && preserve_oilpan_reservation(len, prot, heap, true);
         if heap && crate::identity::mac() && !heap_fits_range(len, align) {
             // Large aligned cages cannot fit even in an empty heap. Fragmentation alone
             // must never let an ordinary tagged allocation leave the heap range.
             let hint = if (kHeapRangeHi..hi).contains(&addr) { addr } else { kHeapRangeHi };
-            addr = allocate_in(len, hint, align, kHeapRangeHi, hi, false);
+            addr = allocate_in(len, hint, align, kHeapRangeHi, hi, false, false);
         } else if heap {
             let hint = if addr >= kHeapRangeLo && addr < kHeapRangeHi { addr } else { kHeapRangeLo };
-            addr = allocate_in(len, hint, align, kHeapRangeLo, kHeapRangeHi, false);
+            addr = allocate_in(len, hint, align, kHeapRangeLo, kHeapRangeHi, false, false);
         } else if !crate::identity::mac() {
             let hint = if addr >= kGuestLo && addr < kDefaultRangeEnd { addr } else { kAllocHint };
             // Search below the hint before reporting a full range. A global
             // allocation can spill above hi despite a suitable aligned hole below.
-            addr = allocate_in(len, hint, align, kGuestLo, kDefaultRangeEnd, true);
+            addr = allocate_in(len, hint, align, kGuestLo, kDefaultRangeEnd, true, false);
         } else {
-            // On macOS (192 GiB VA), large non-heap reservations (e.g. PartitionAlloc / V8 cages)
+            // On macOS (192 GiB+ VA), large non-heap reservations (e.g. PartitionAlloc / V8 cages)
             // overflow [kGuestLo, kDefaultRangeEnd). Let non-heap allocations use [kHeapRangeHi,
             // guest_hi()) while keeping [kDefaultRangeEnd, kHeapRangeHi) reserved for remote slots
             // and heap-tagged allocations.
-            addr = allocate_macos_non_heap(len, addr, align, hi);
+            addr = allocate_macos_non_heap(len, addr, align, hi, preserve_oilpan);
         }
         if addr == 0 {
             return 3; // KERN_NO_SPACE
@@ -1228,9 +1303,9 @@ mod tests {
         assert_ne!(aligned, 0);
         assert_eq!(aligned % (8 << 30), 0);
         mark(aligned, kPage, false);
-        let wrapped = allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd, true);
+        let wrapped = allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd, true, false);
         assert_eq!(wrapped, 8 << 30);
-        assert_eq!(allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd, true), 0);
+        assert_eq!(allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd, true, false), 0);
         mark(wrapped, kPage, false);
         let first = allocate(kPage, u64::MAX, 0);
         assert_eq!(first, kGuestLo);
@@ -1338,7 +1413,7 @@ mod tests {
         let a = allocate_heap(3 * kPage);
         assert!(a >= kHeapRangeLo && a < kHeapRangeHi);
         assert!(!is_free(a, kPage));
-        let b = allocate_in(kPage, kHeapRangeLo, 4 * kPage, kGuestLo, kGuestHi, false);
+        let b = allocate_in(kPage, kHeapRangeLo, 4 * kPage, kGuestLo, kGuestHi, false, false);
         assert_eq!(b & (4 * kPage - 1), 0);
         assert!(b >= a + 3 * kPage);
         mark(a, 3 * kPage, false);
@@ -1375,7 +1450,7 @@ mod tests {
         mark(kNestingStart, kNestingEnd - kNestingStart, true);
         // 64 GiB allocation cannot fit below kDefaultRangeEnd (12 GiB) or below kNestingStart,
         // so on macOS it spills above kNestingEnd into [kHeapRangeHi, kGuestHiMac).
-        let huge = allocate_macos_non_heap(64 << 30, 0, 64 << 30, kGuestHiMac);
+        let huge = allocate_macos_non_heap(64 << 30, 0, 64 << 30, kGuestHiMac, false);
         assert!(huge >= kHeapRangeHi && huge + (64 << 30) <= kGuestHiMac, "huge={huge:#x}");
         assert_eq!(huge % (64 << 30), 0);
         assert!(range_in_guest(huge, 64 << 30));

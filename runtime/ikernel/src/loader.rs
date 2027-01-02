@@ -1680,7 +1680,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     unsafe { libc::closedir(d) };
     if gpu::present() {
         // macOS has no CPU-only QuartzCore patches to undo.
-        if identity::ios() {
+        if identity::ios() && !identity::older() {
             let id = identity::get();
             // SAFETY: the header and mapped ranges were populated above, before guest threads start.
             let uuid = unsafe { (*g_cache.get()).uuid };

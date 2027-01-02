@@ -1218,7 +1218,7 @@ pub fn thread_suspend_port(port: u32) -> c_int {
     logf!("ikernel: thread_suspend: thread %d did not stop in a second", tid);
     // SAFETY: the peer still owns the same block.
     let count = word(unsafe { &raw mut (*th).suspend_count });
-    let _ = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v > 0).then(|| v - 1));
+    let _ = count.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v > 0).then(|| v - 1));
     futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
     5
 }
@@ -1329,16 +1329,25 @@ pub fn wait_interruptibly(w: &AtomicU32, expect: u32, timeout_ns: i64) -> Waited
     }
 }
 
+/// Publishes or clears a futex wait word on `th` so guest signal delivery wakes it.
+pub(crate) fn set_wait_word(th: *mut ThreadHost, w: Option<*const AtomicU32>) {
+    if !th.is_null() {
+        // SAFETY: th is the calling thread's live ThreadHost block.
+        unsafe { (*th).wait_word.store(w.map_or(null_mut(), |p| p.cast_mut()), Ordering::SeqCst) };
+    }
+}
+
 /// In a signal handler: the wait this thread is in, or about to enter, ends.
 fn interrupt_wait(th: *mut ThreadHost) {
     if th.is_null() {
         return;
     }
-    // SAFETY: this thread's live block; the word is in the shared arena, which is never unmapped.
+    // SAFETY: this thread's live block; the word is in the shared arena or static kqueue table.
     if let Some(w) = unsafe { (*th).wait_word.load(Ordering::SeqCst).as_ref() } {
         let saved = errno();
         w.fetch_add(1, Ordering::SeqCst);
         shm::futex_wake_all(w);
+        crate::lock::futex_call(w.as_ptr().cast(), FUTEX_WAKE_PRIVATE, i32::MAX, null());
         set_errno(saved);
     }
 }

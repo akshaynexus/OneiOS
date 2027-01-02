@@ -92,7 +92,12 @@ pub fn getdirentries64(fd: c_int, out: &mut [u8], base: Option<&mut i64>, err: &
         loop {
             let mut pos = libc::lseek(fd, 0, libc::SEEK_CUR);
             let want = if buf.len() < cap { buf.len() } else { cap };
-            let n = libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), want) as isize;
+            let n = loop {
+                let r = libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), want) as isize;
+                if r >= 0 || errno() != libc::EINTR {
+                    break r;
+                }
+            };
             if n < 0 {
                 *err = d::err(errno());
                 return -1;

@@ -2095,7 +2095,7 @@ mod tests {
 
     #[test]
     fn a_power_transition_in_another_guest_process_wakes_idle_clients() {
-        let _g = TEST_GUARD.lock().unwrap();
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         let old = SHARED.load(Ordering::Acquire);
         init();

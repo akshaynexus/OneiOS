@@ -204,13 +204,13 @@ fn now() -> i64 {
 struct Who {
     uid: u32,
     gid: u32,
+    cred: proc::Cred,
     pid: i32,
 }
 
 fn who() -> Who {
-    // SAFETY: the calling thread's credential.
-    let c = unsafe { &*proc::cred() };
-    Who { uid: c.euid, gid: c.egid, pid: proc::self_pid() }
+    let cred = proc::cred_copy();
+    Who { uid: cred.euid, gid: cred.egid, cred, pid: proc::self_pid() }
 }
 
 fn permitted(i: &Info, who: Who, mask: u16) -> bool {
@@ -218,7 +218,7 @@ fn permitted(i: &Info, who: Who, mask: u16) -> bool {
         return true;
     } else if who.uid == i.uid || who.uid == i.creator {
         6
-    } else if who.gid == i.gid || who.gid == i.group {
+    } else if who.cred.in_group(i.gid) || who.cred.in_group(i.group) {
         3
     } else {
         0
@@ -598,9 +598,19 @@ mod tests {
     #[test]
     fn permissions_are_the_sets_mode() {
         let i = Info { uid: 501, gid: 20, creator: 502, group: 21, mode: 0o640, ..Info::default() };
-        let can = |uid, gid, mask| permitted(&i, Who { uid, gid, pid: 2 }, mask);
+        let can = |uid, gid, mask| {
+            permitted(
+                &i,
+                Who { uid, gid, cred: proc::Cred { euid: uid, egid: gid, ..proc::Cred::default() }, pid: 2 },
+                mask,
+            )
+        };
         assert!(can(0, 0, 6) && can(501, 0, 6) && can(502, 0, 6));
         assert!(can(503, 20, 4) && can(503, 21, 4) && !can(503, 20, 2));
         assert!(!can(503, 22, 4));
+        let mut cred = proc::Cred { euid: 503, egid: 22, ngroups: 1, ..proc::Cred::default() };
+        cred.groups[0] = 20;
+        assert!(permitted(&i, Who { uid: 503, gid: 22, cred, pid: 2 }, 4));
+        assert!(!permitted(&i, Who { uid: 503, gid: 22, cred, pid: 2 }, 2));
     }
 }

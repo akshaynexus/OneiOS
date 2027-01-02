@@ -259,12 +259,24 @@ struct SoDnRef {
 
 const kInlineRefTasks: usize = 8;
 
-// Only overlapping EVFILT_MACHPORT registrations allocate a second record.
-// Keep it in the IPC arena so a different task can tear down a receive right.
+// One EVFILT_MACHPORT registration on a port or port set. Multiple tasks can hold
+// watches on the same port across receive-right check-in (e.g. launchd's dormant
+// MachServices knote alongside a checked-in daemon's dispatch_mach knote), and one
+// task can watch a port from multiple kqueues or udata-specific sources.
 #[repr(C)]
-struct ReadyLink {
+#[derive(Clone, Copy)]
+struct ReadyWatch {
+    next: *mut ReadyWatch,
     cookie: u64,
-    next: *mut ReadyLink,
+    task: i32, // -1 when Port::hook's inline slot is empty
+    task_gen: u32,
+    name: u32,    // watched Mach port name (knote ident) in `task`
+    posted: bool, // port id is queued in `task`'s ring for this watch
+}
+const _: () = assert!(size_of::<ReadyWatch>() <= 32);
+
+impl ReadyWatch {
+    const EMPTY: Self = Self { next: ptr::null_mut(), cookie: 0, task: -1, task_gen: 0, name: 0, posted: false };
 }
 
 /// One port-set membership edge connecting a receive port and a port set (iDroid #3178).
@@ -333,11 +345,9 @@ struct Port {
     mscount: u32,
     ns_notify: NotifyRef,
     context: u64,
-    hook_task: i32, // task whose kevent watches this port (-1: none)
-    hook_cookie: u64,
-    other_hooks: *mut ReadyLink,
-    hook_posted: bool, // it is in that task's ring, not yet taken out by the watcher
+    hook: ReadyWatch, // inline primary kevent watch (hook.task == -1: none); hook.next chains extras
     deadline: u64,
+    leeway: u64,
     armed: bool,
     // An eventlink's end (kobj_data: its count): the other end; how a thread is associated
     // with this one (kEventlink*: ipc.h), and the association's generation, which each
@@ -427,6 +437,7 @@ const kValidExcMask: u32 = ((1 << kExcSlots) - 1) & !1;
 #[repr(C)]
 struct Task {
     used: bool,
+    gen: u32, // monotonic generation across task slot reuse
     pid: i32,
     task_port: u32,              // port id of its task port
     task_name_port: u32,         // task identity and basic info, no task control
@@ -464,10 +475,11 @@ struct Ipc {
     lock: shm::Lock,
     modem_interests: *mut ModemInterest,
     free_set_links: *mut SetLink,
-    port_hi: u32,        // one past highest port id ever allocated (1..kMaxPorts)
-    port_free_head: u32, // FIFO ring head of recycled port ids
-    port_free_tail: u32, // FIFO ring tail of recycled port ids
-    task_hi: u32,        // one past highest task slot ever allocated
+    watch_free: *mut ReadyWatch, // pooled under g->lock for multi-watcher ports
+    port_hi: u32,                // one past highest port id ever allocated (1..kMaxPorts)
+    port_free_head: u32,         // FIFO ring head of recycled port ids
+    port_free_tail: u32,         // FIFO ring tail of recycled port ids
+    task_hi: u32,                // one past highest task slot ever allocated
     host_port: u32,
     host_priv_port: u32,
     clock_port: u32,
@@ -858,6 +870,101 @@ fn entry(name: u32) -> *mut Entry {
     entry_in(cur_task(), name)
 }
 
+fn task_matches(task: c_int, expected_pid: i32) -> bool {
+    if !(0..kMaxTasks).contains(&task) {
+        return false;
+    }
+    // SAFETY: caller holds g->lock and task is in range.
+    unsafe {
+        let tk = task_ptr(task);
+        (*tk).used && (expected_pid < 0 || (*tk).pid == expected_pid)
+    }
+}
+
+fn watch_task_alive(w: &ReadyWatch) -> bool {
+    if !(0..kMaxTasks).contains(&w.task) {
+        return false;
+    }
+    // SAFETY: caller holds g->lock and w.task is in range.
+    unsafe {
+        let tk = task_ptr(w.task);
+        (*tk).used && (*tk).gen == w.task_gen
+    }
+}
+
+fn free_watch_node(w: *mut ReadyWatch) {
+    // SAFETY: caller holds g->lock and w came from shm::make::<ReadyWatch>.
+    unsafe {
+        let ig = ipc_g();
+        (*w).next = (*ig).watch_free;
+        (*ig).watch_free = w;
+    }
+}
+
+fn clear_all_watches(p: *mut Port) {
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        while !(*p).hook.next.is_null() {
+            let w = (*p).hook.next;
+            (*p).hook.next = (*w).next;
+            free_watch_node(w);
+        }
+        (*p).hook = ReadyWatch::EMPTY;
+    }
+}
+
+fn remove_watches_if(p: *mut Port, mut pred: impl FnMut(&ReadyWatch) -> bool) {
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        if (*p).hook.task < 0 {
+            return;
+        }
+        let mut cur = ptr::addr_of_mut!((*p).hook.next);
+        while !(*cur).is_null() {
+            let w = *cur;
+            if pred(&*w) {
+                *cur = (*w).next;
+                free_watch_node(w);
+            } else {
+                cur = ptr::addr_of_mut!((*w).next);
+            }
+        }
+        if pred(&(*p).hook) {
+            let next = (*p).hook.next;
+            if !next.is_null() {
+                (*p).hook = *next;
+                free_watch_node(next);
+            } else {
+                (*p).hook = ReadyWatch::EMPTY;
+            }
+        }
+    }
+}
+
+fn logged_hook_task(p: *const Port) -> i32 {
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        if (*p).hook.task < 0 {
+            return -1;
+        }
+        let mut w = ptr::addr_of!((*p).hook);
+        while !w.is_null() {
+            if watch_task_alive(&*w) && (*w).task == (*p).recv_task {
+                return (*w).task;
+            }
+            w = (*w).next;
+        }
+        let mut w = ptr::addr_of!((*p).hook);
+        while !w.is_null() {
+            if watch_task_alive(&*w) {
+                return (*w).task;
+            }
+            w = (*w).next;
+        }
+        -1
+    }
+}
+
 fn free_port(id: u32) {
     let p = port_ptr(id);
     // SAFETY: caller holds g->lock.
@@ -865,7 +972,7 @@ fn free_port(id: u32) {
         if !(*p).used {
             return;
         }
-        forget_hooks(p);
+        clear_all_watches(p);
         (*p).used = false;
         let ig = ipc_g();
         let tail = (*ig).port_free_tail as usize;
@@ -921,7 +1028,7 @@ fn try_alloc_port(kind: Kind) -> u32 {
             (*p).alive = true;
             (*p).kind = kind;
             (*p).recv_task = -1;
-            (*p).hook_task = -1;
+            (*p).hook = ReadyWatch::EMPTY;
             (*p).owner_task = -1;
         }
     }
@@ -1277,7 +1384,10 @@ fn free_name_in(t: c_int, name: u32) {
     }
     let idx = index_of(name);
     // SAFETY: caller holds g->lock.
-    let (dn, ep) = unsafe { ((*e).dn_notify, (*e).port) };
+    let (dn, ep, ep_gen) = unsafe { ((*e).dn_notify, (*e).port, (*e).port_gen) };
+    if ep != 0 && ep != kDead && port_alive(ep, ep_gen) {
+        remove_watches_if(port_ptr(ep), |w| !watch_task_alive(w) || (w.task == t && w.name == name));
+    }
     detach_dn_notify(t, idx, e);
     clear_rev(t, ep, idx);
     // SAFETY: caller holds g->lock.
@@ -1301,35 +1411,90 @@ fn free_name(name: u32) {
 
 fn post_hook(p: *mut Port, id: u32) {
     // SAFETY: caller holds g->lock.
-    let hook_task = unsafe { (*p).hook_task };
-    if hook_task < 0 {
-        return;
-    }
-    let t = task_ptr(hook_task);
-    // A port is in the ring once however many messages arrive before the watcher runs (a
-    // busy system keeps it waiting), and what does not fit is not forgotten: a message
-    // whose arrival nobody hears of stays in its port for good.
-    // SAFETY: caller holds g->lock.
     unsafe {
-        let was_posted = (*p).hook_posted;
-        if !was_posted {
-            let next = ((*t).ring_tail as usize + 1) % kRing;
-            if next != (*t).ring_head as usize {
-                (*t).ring[(*t).ring_tail as usize] = id;
-                (*t).ring_tail = next as u32;
-                (*p).hook_posted = true;
-            } else {
-                (*t).ring_overflow = true;
+        let recv_t = (*p).recv_task;
+        if (*p).hook.task < 0 || !(0..kMaxTasks).contains(&recv_t) {
+            return;
+        }
+        let t = task_ptr(recv_t);
+        if !(*t).used {
+            return;
+        }
+        let tgen = (*t).gen;
+        let mut matched = false;
+        let mut already_posted = false;
+        let mut need_post = false;
+        let mut w = ptr::addr_of_mut!((*p).hook);
+        while !w.is_null() {
+            if (*w).task == recv_t && (*w).task_gen == tgen {
+                matched = true;
+                if (*w).posted {
+                    already_posted = true;
+                } else {
+                    need_post = true;
+                }
+            }
+            w = (*w).next;
+        }
+        if !matched {
+            return;
+        }
+        // A port is in the ring once however many messages arrive before the watcher runs (a
+        // busy system keeps it waiting), and what does not fit is not forgotten: a message
+        // whose arrival nobody hears of stays in its port for good.
+        if need_post {
+            let mut in_ring = already_posted;
+            if !in_ring {
+                let next = ((*t).ring_tail as usize + 1) % kRing;
+                if next != (*t).ring_head as usize {
+                    (*t).ring[(*t).ring_tail as usize] = id;
+                    (*t).ring_tail = next as u32;
+                    in_ring = true;
+                } else {
+                    (*t).ring_overflow = true;
+                }
+            }
+            if in_ring {
+                let mut w = ptr::addr_of_mut!((*p).hook);
+                while !w.is_null() {
+                    if (*w).task == recv_t && (*w).task_gen == tgen {
+                        (*w).posted = true;
+                    }
+                    w = (*w).next;
+                }
             }
         }
         let events = ptr::addr_of!((*t).events);
         (*events).fetch_add(1, Ordering::Release);
-        // When `was_posted` is already true, `id` is already queued in `(*t).ring` (`ring_head != ring_tail`)
+        // When `already_posted` is already true, `id` is already queued in `(*t).ring` (`ring_head != ring_tail`)
         // and the earlier transition already woke/signaled the task watcher; skip redundant futex wakes while
         // preserving `events` sequence increments. Multiple distinct ports targeting the same task coalesce in
         // `WakeBatch` before `g->lock` is released.
-        if !was_posted && (*ptr::addr_of!((*t).waiters)).load(Ordering::Relaxed) > 0 {
+        if !already_posted && (*ptr::addr_of!((*t).waiters)).load(Ordering::Relaxed) > 0 {
             wake_enqueue(events, true);
+        }
+    }
+}
+
+/// When a receive right arrives in `t` under `name`, prune stale watches of `t` bound to
+/// another name and immediately notify any surviving watch of `t` if messages are queued.
+fn hook_on_arrival(p: *mut Port, id: u32, t: c_int, name: u32) {
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        if (*p).hook.task < 0 {
+            return;
+        }
+        let tgen = (*task_ptr(t)).gen;
+        remove_watches_if(p, |w| !watch_task_alive(w) || (w.task == t && w.name != name));
+        if !(*p).head.is_null() && (*p).hook.task >= 0 {
+            let mut w = ptr::addr_of!((*p).hook);
+            while !w.is_null() {
+                if (*w).task == t && (*w).task_gen == tgen {
+                    post_hook(p, id);
+                    break;
+                }
+                w = (*w).next;
+            }
         }
     }
 }
@@ -1506,7 +1671,9 @@ fn detach_receiver(id: u32) {
     unsafe {
         (*p).recv_task = -1;
         (*p).receiver_epoch = (*p).receiver_epoch.wrapping_add(1);
-        forget_hooks(p);
+        // Keep surviving tasks' dormant watches (such as launchd's MachServices knote) so
+        // hook_on_arrival and later messages wake the supervisor once R_RECEIVE returns.
+        remove_watches_if(p, |w| !watch_task_alive(w));
         (*p).mscount = 0;
         (*p).seqno = 0;
         (*p).context = 0;
@@ -1529,7 +1696,7 @@ fn destroy_set(set_id: u32, wake_self: bool) {
         (*s).ready_tail = ptr::null_mut();
         (*s).alive = false;
         (*s).recv_task = -1;
-        (*s).hook_task = -1;
+        clear_all_watches(s);
         if wake_self {
             wake(set_id, true);
         } else {
@@ -1875,7 +2042,7 @@ fn enqueue(id: u32, m: *mut Msg) {
         (
             (*m).id,
             (*p).recv_task,
-            (*p).hook_task,
+            logged_hook_task(p),
             (*p).nsets,
             (*p).count,
             (*m).body(),
@@ -2295,6 +2462,7 @@ fn insert_in(t: c_int, id: u32, right: u8) -> u32 {
             }
             ((*task_ptr(t)).pid, (*p).count)
         };
+        hook_on_arrival(p, id, t, n);
         ilog!(
             kLoad,
             "ipc: receive right of port %u arrives in task %d (pid %d) as %#x (queued %u)",
@@ -3428,9 +3596,9 @@ static g_timer_seq: AtomicU32 = AtomicU32::new(0);
 // even if the port that set that deadline has since been cancelled or moved.
 static g_timer_next: Global<u64> = Global::new(u64::MAX);
 
-// Whether port `id` is still a timer of this task; fires it, or lowers `next` to its
-// deadline, if it is armed.
-fn timer_look(id: u32, now: u64, next: &mut u64) -> bool {
+// Whether port `id` is still a timer of this task; fires it if due, or lowers `next_latest`
+// to its expiry ceiling (`deadline + leeway`) if it is still armed in the future.
+fn timer_look(id: u32, now: u64, next_latest: &mut u64) -> bool {
     let p = port_ptr(id);
     // SAFETY: caller holds g->lock.
     unsafe {
@@ -3447,8 +3615,11 @@ fn timer_look(id: u32, now: u64, next: &mut u64) -> bool {
             (*m).body_len = 24; // mk_timer_expire_msg_t has three zero uint64s in the zeroed envelope.
             (*m).dest_right = R_SEND;
             enqueue(id, m);
-        } else if (*p).deadline < *next {
-            *next = (*p).deadline;
+        } else {
+            let latest = (*p).deadline.saturating_add((*p).leeway).min(u64::MAX - 1);
+            if latest < *next_latest {
+                *next_latest = latest;
+            }
         }
         true
     }
@@ -3554,18 +3725,25 @@ extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
             let _h = IpcHold::new();
             // SAFETY: hold g->lock.
             unsafe {
+                let tgen = (*t).gen;
                 if (*t).ring_overflow {
                     (*t).ring_overflow = false;
                     let port_hi = (*ipc_g()).port_hi;
                     for id in 1..port_hi {
                         let p = port_ptr(id);
-                        if (*p).used
-                            && (*p).hook_task == my_task
-                            && !(*p).hook_posted
-                            && (!(*p).head.is_null() || (*p).kind == Kind::kSet)
-                        {
-                            overflow.push((*p).hook_cookie);
-                            copy_other_hooks(p, &mut overflow);
+                        if !(*p).used || (*p).hook.task < 0 || (*p).recv_task != my_task {
+                            continue;
+                        }
+                        let ready =
+                            if (*p).kind == Kind::kSet { !(*p).ready_head.is_null() } else { !(*p).head.is_null() };
+                        if ready {
+                            let mut w = ptr::addr_of!((*p).hook);
+                            while !w.is_null() {
+                                if (*w).task == my_task && (*w).task_gen == tgen {
+                                    overflow.push((*w).cookie);
+                                }
+                                w = (*w).next;
+                            }
                         }
                     }
                 }
@@ -3573,11 +3751,26 @@ extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
                     let id = (*t).ring[(*t).ring_head as usize];
                     (*t).ring_head = (((*t).ring_head as usize) + 1) as u32 % kRing as u32;
                     let p = port_ptr(id);
-                    if (*p).used && (*p).hook_task == my_task && (*p).hook_posted {
-                        (*p).hook_posted = false;
-                        batch[nbatch] = (*p).hook_cookie;
-                        copy_other_hooks(p, &mut overflow);
-                        nbatch += 1;
+                    if !(*p).used || (*p).hook.task < 0 {
+                        continue;
+                    }
+                    // A queued port id can outlive the hook that posted it, and a port whose receive
+                    // right has left this task is not this task's kevent's to hear of.
+                    let deliver = (*p).recv_task == my_task;
+                    let mut w = ptr::addr_of_mut!((*p).hook);
+                    while !w.is_null() {
+                        if (*w).task == my_task && (*w).task_gen == tgen && (*w).posted {
+                            (*w).posted = false;
+                            if deliver {
+                                if nbatch < 32 {
+                                    batch[nbatch] = (*w).cookie;
+                                    nbatch += 1;
+                                } else {
+                                    overflow.push((*w).cookie);
+                                }
+                            }
+                        }
+                        w = (*w).next;
                     }
                 }
                 cleanup = ptr::replace(&raw mut (*t).fileport_cleanup, ptr::null_mut());
@@ -3640,6 +3833,14 @@ fn new_task(pid: i32) -> c_int {
             if (*tk).used {
                 continue;
             }
+            let next_gen = {
+                let gen = (*tk).gen.wrapping_add(1);
+                if gen == 0 {
+                    1
+                } else {
+                    gen
+                }
+            };
             // Fresh slots come zero-initialized from memfd; reused slots were cleared by
             // task_destroy(), so only reclaim memfd pages if the prior task grew very large.
             if (*tk).ever_used && (*tk).name_hi > 4096 {
@@ -3648,6 +3849,7 @@ fn new_task(pid: i32) -> c_int {
             ptr::write_bytes(tk.cast::<u8>(), 0, size_of::<Task>());
             (*tk).used = true;
             (*tk).ever_used = true;
+            (*tk).gen = next_gen;
             (*tk).pid = pid;
             (*tk).name_next = 0x10;
             (*tk).name_hi = 0x10;
@@ -3827,6 +4029,9 @@ pub fn task_destroy(t: c_int, pid: i32) {
             clear_rev(t, ep, i);
             let name = (*e).name(i);
             *e = Entry::default();
+            if ep != 0 && ep != kDead && port_alive(ep, ep_gen) {
+                remove_watches_if(port_ptr(ep), |w| !watch_task_alive(w) || w.task == t);
+            }
             if was_pset {
                 destroy_set(ep, false);
             } else {
@@ -5241,23 +5446,127 @@ pub fn port_destruct(name: u32, srdelta: i32, _guard: u64) -> c_int {
         if e.is_null() || !(*e).recv {
             return 17;
         }
+        let id = (*e).port;
+        let id_gen = (*e).port_gen;
+        let mut deferred_ns = NotifyRef::default();
+        let mut deferred_mscount = 0u32;
         if srdelta < 0 {
             let dlt = srdelta.unsigned_abs();
             if (*e).send_urefs >= dlt {
+                if port_alive(id, id_gen) {
+                    let p = port_ptr(id);
+                    // Match port_destroy / XNU ipc_right_destruct: emit NO_SENDERS after
+                    // kill_port hands off any rescued receive right via PORT_DESTROYED.
+                    if (*p).ns_notify.is_set() && i64::from((*p).srights) <= i64::from(dlt) {
+                        deferred_ns = (*p).ns_notify;
+                        deferred_mscount = (*p).mscount;
+                        (*p).ns_notify = NotifyRef::default();
+                    }
+                }
                 (*e).send_urefs -= dlt;
                 for _ in 0..dlt {
-                    drop_send((*e).port);
+                    if !port_alive(id, id_gen) {
+                        break;
+                    }
+                    drop_send(id);
                 }
             }
         }
-        let id = (*e).port;
         (*e).recv = false;
-        kill_port(id, true);
-        if (*e).send_urefs == 0 && (*e).sonce == 0 && (*e).dead_urefs == 0 {
+        if port_alive(id, id_gen) {
+            kill_port(id, true);
+        }
+        let should_free = (*e).send_urefs == 0 && (*e).sonce == 0 && (*e).dead_urefs == 0;
+        if deferred_ns.is_set() {
+            notify(deferred_ns, 70 /*MACH_NOTIFY_NO_SENDERS*/, deferred_mscount);
+        }
+        if should_free {
             free_name(name);
         }
     }
     0
+}
+
+fn port_destroy_locked(task: c_int, name: u32, expected_pid: i32) -> c_int {
+    if !task_matches(task, expected_pid) {
+        return 16; // KERN_INVALID_TASK
+    }
+    if name == 0 || name == kDead {
+        return 0;
+    }
+    let e = entry_in(task, name);
+    if e.is_null() {
+        return 15; // KERN_INVALID_NAME
+    }
+    // SAFETY: caller holds g->lock and e is live.
+    unsafe {
+        let ep = (*e).port;
+        let ep_gen = (*e).port_gen;
+        let was_pset = (*e).pset;
+        let was_recv = (*e).recv;
+        let send_urefs = (*e).send_urefs;
+        let sonce = (*e).sonce;
+        if !was_pset && !was_recv && send_urefs != 0 && port_alive(ep, ep_gen) && fixed_kobj(port_ptr(ep)) {
+            return 0;
+        }
+        let dn = (*e).dn_notify;
+        let mut deferred_ns = NotifyRef::default();
+        let mut deferred_mscount = 0u32;
+        if !was_pset && was_recv && send_urefs != 0 && port_alive(ep, ep_gen) {
+            let p = port_ptr(ep);
+            if (*p).ns_notify.is_set() && i64::from((*p).srights) <= i64::from(send_urefs) {
+                deferred_ns = (*p).ns_notify;
+                deferred_mscount = (*p).mscount;
+                (*p).ns_notify = NotifyRef::default();
+            }
+        }
+        let idx = index_of(name);
+        if ep != 0 && ep != kDead && port_alive(ep, ep_gen) {
+            remove_watches_if(port_ptr(ep), |w| !watch_task_alive(w) || (w.task == task && w.name == name));
+        }
+        detach_dn_notify(task, idx, e);
+        clear_rev(task, ep, idx);
+        *e = Entry { gen_sp: (*e).gen_sp.wrapping_add(4) & !3, ..Entry::default() };
+        let tk = task_ptr(task);
+        let tail = (*tk).name_free_tail;
+        if idx >= 0x10 && tail.wrapping_add(1) != (*tk).name_free_head {
+            (*tk).name_free[tail as usize] = idx as u16;
+            (*tk).name_free_tail = tail.wrapping_add(1);
+        }
+        if was_pset {
+            destroy_set(ep, true);
+        } else {
+            if was_recv && port_alive(ep, ep_gen) {
+                kill_port(ep, true);
+            }
+            if send_urefs != 0 && port_alive(ep, ep_gen) {
+                for _ in 0..send_urefs {
+                    if !port_alive(ep, ep_gen) {
+                        break;
+                    }
+                    drop_send(ep);
+                }
+            }
+            if sonce != 0 && port_alive(ep, ep_gen) {
+                for _ in 0..sonce {
+                    notify_send_once(ep);
+                }
+            }
+        }
+        if deferred_ns.is_set() {
+            notify(deferred_ns, 70 /*MACH_NOTIFY_NO_SENDERS*/, deferred_mscount);
+        }
+        if dn.is_set() {
+            notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name);
+        }
+    }
+    0
+}
+
+#[allow(dead_code)]
+pub fn port_destroy(task: c_int, name: u32, expected_pid: i32) -> c_int {
+    let _h = IpcHold::new();
+    port_destroy_locked(task, name, expected_pid)
 }
 
 fn fixed_kobj(p: *const Port) -> bool {
@@ -5820,8 +6129,15 @@ pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) ->
 }
 
 pub fn port_set_attributes(name: u32, flavor: i32, info: &[i32]) -> c_int {
+    port_set_attributes_task(cur_task(), -1, name, flavor, info)
+}
+
+pub fn port_set_attributes_task(task: c_int, expected_pid: i32, name: u32, flavor: i32, info: &[i32]) -> c_int {
     let _h = IpcHold::new();
-    let e = entry(name);
+    if task != cur_task() && !task_matches(task, expected_pid) {
+        return 16; // KERN_INVALID_TASK
+    }
+    let e = entry_in(task, name);
     if e.is_null() {
         return 15; // KERN_INVALID_NAME
     }
@@ -6297,6 +6613,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
         }
         let mut kind = Kobj::kNone;
         let mut kdata = 0u64;
+        let mut kpid = -1i32;
         let mut bank = None;
         // Take the process lock before entering IPC, and only for messages
         // carrying a voucher send right.
@@ -6335,6 +6652,12 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     let p = port_ptr((*re).port);
                     kind = (*p).kobj;
                     kdata = (*p).kobj_data;
+                    if matches!(kind, Kobj::kTask | Kobj::kTaskName) {
+                        let tid = kdata as c_int;
+                        if (0..kMaxTasks).contains(&tid) && (*task_ptr(tid)).used {
+                            kpid = (*task_ptr(tid)).pid;
+                        }
+                    }
                     bank = (*p).bank.as_ref().copied();
                 }
                 // A MOVE_SEND to a kernel object consumes the voucher too,
@@ -6397,6 +6720,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                 id: a.id,
                 body: buf.wrapping_add(24),
                 kobj_data: kdata,
+                kobj_pid: kpid,
                 bank,
                 ..mig::Request::default()
             };
@@ -6505,33 +6829,6 @@ fn watchable_port(name: u32) -> Option<*mut Port> {
     }
 }
 
-// The IPC lock protects all three operations. Never take the kevent lock
-// here. The watcher invokes callbacks from its snapshot after unlocking.
-unsafe fn forget_hooks(p: *mut Port) {
-    // SAFETY: the caller exclusively holds the port and its list under the IPC lock.
-    unsafe {
-        while !(*p).other_hooks.is_null() {
-            let link = (*p).other_hooks;
-            (*p).other_hooks = (*link).next;
-            shm::free(link.cast());
-        }
-        (*p).hook_task = -1;
-        (*p).hook_cookie = 0;
-        (*p).hook_posted = false;
-    }
-}
-
-unsafe fn copy_other_hooks(p: *const Port, out: &mut Vec<u64>) {
-    // SAFETY: the port and every link are live while the caller holds the IPC lock.
-    unsafe {
-        let mut link = (*p).other_hooks;
-        while !link.is_null() {
-            out.push((*link).cookie);
-            link = (*link).next;
-        }
-    }
-}
-
 /// The port or set this task can watch under `name` now, 0: none.
 pub fn ready_hook_key(name: u32) -> u64 {
     let _h = IpcHold::new();
@@ -6547,16 +6844,38 @@ pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) -> u64 {
         // SAFETY: hold g->lock.
         unsafe {
             g_hook.store(hook as usize, Ordering::Release);
-            if (*p).hook_task == cur_task() {
-                let older = shm::make::<ReadyLink>(1);
-                older.write(ReadyLink { cookie: (*p).hook_cookie, next: (*p).other_hooks });
-                (*p).other_hooks = older;
-            } else {
-                (*p).hook_task = cur_task();
-                (*p).hook_posted = false;
+            remove_watches_if(p, |w| !watch_task_alive(w));
+            let me = cur_task();
+            let tgen = (*task_ptr(me)).gen;
+            let mut found: *mut ReadyWatch = ptr::null_mut();
+            if (*p).hook.task >= 0 {
+                let mut w = ptr::addr_of_mut!((*p).hook);
+                while !w.is_null() {
+                    if (*w).task == me && (*w).task_gen == tgen && (*w).cookie == cookie {
+                        found = w;
+                        break;
+                    }
+                    w = (*w).next;
+                }
             }
-            (*p).hook_cookie = cookie;
-            let r = !(*p).head.is_null() || ((*p).kind == Kind::kSet && !(*p).ready_head.is_null());
+            if !found.is_null() {
+                (*found).name = name;
+                (*found).posted = false;
+            } else if (*p).hook.task < 0 {
+                (*p).hook = ReadyWatch { next: ptr::null_mut(), cookie, task: me, task_gen: tgen, name, posted: false };
+            } else {
+                let ig = ipc_g();
+                let w = if !(*ig).watch_free.is_null() {
+                    let node = (*ig).watch_free;
+                    (*ig).watch_free = (*node).next;
+                    node
+                } else {
+                    shm::make::<ReadyWatch>(1)
+                };
+                *w = ReadyWatch { next: (*p).hook.next, cookie, task: me, task_gen: tgen, name, posted: false };
+                (*p).hook.next = w;
+            }
+            let r = if (*p).kind == Kind::kSet { !(*p).ready_head.is_null() } else { !(*p).head.is_null() };
             (r, port_key((*entry(name)).port))
         }
     };
@@ -6569,30 +6888,17 @@ pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) -> u64 {
 
 pub fn clear_ready_hook(name: u32, cookie: u64) {
     let _h = IpcHold::new();
-    if let Some(p) = watchable_port(name) {
-        // SAFETY: hold g->lock, this task owns the receive or set right.
-        unsafe {
-            if (*p).hook_task != cur_task() {
-                return;
-            }
-            let mut slot = ptr::addr_of_mut!((*p).other_hooks);
-            if (*p).hook_cookie == cookie {
-                if (*slot).is_null() {
-                    forget_hooks(p);
-                    return;
-                }
-                (*p).hook_cookie = (**slot).cookie;
-            } else {
-                while !(*slot).is_null() && (**slot).cookie != cookie {
-                    slot = ptr::addr_of_mut!((**slot).next);
-                }
-                if (*slot).is_null() {
-                    return;
-                }
-            }
-            let removed = *slot;
-            *slot = (*removed).next;
-            shm::free(removed.cast());
+    let e = entry(name);
+    // SAFETY: hold g->lock. Allow clearing this task's own watch even if the receive right
+    // was moved to another task (as launchd does when a job checks in).
+    unsafe {
+        if !e.is_null() && (*e).port != kDead && port_alive((*e).port, (*e).port_gen) {
+            let p = port_ptr((*e).port);
+            let me = cur_task();
+            let tgen = (*task_ptr(me)).gen;
+            remove_watches_if(p, |w| {
+                !watch_task_alive(w) || (w.task == me && w.task_gen == tgen && w.cookie == cookie)
+            });
         }
     }
 }
@@ -6614,20 +6920,13 @@ fn timer_entry(e: *const Entry) -> bool {
 pub fn mk_timer_destroy(name: u32) -> c_int {
     let _h = IpcHold::new();
     let e = entry(name);
-    // SAFETY: hold g->lock.
-    let ep = unsafe {
-        if !timer_entry(e) {
-            return 4;
-        }
-        (*e).recv = false;
-        (*e).port
-    };
-    kill_port(ep, true);
-    free_name(name);
-    0
+    if !timer_entry(e) {
+        return 4;
+    }
+    port_destroy_locked(cur_task(), name, -1)
 }
 
-fn arm_timer(name: u32, deadline_abs: u64) -> Result<bool, c_int> {
+fn arm_timer(name: u32, deadline_abs: u64, leeway_abs: u64) -> Result<bool, c_int> {
     let _h = IpcHold::new();
     let e = entry(name);
     // SAFETY: hold g->lock. Only the worker publishes its next wake, so an
@@ -6638,13 +6937,19 @@ fn arm_timer(name: u32, deadline_abs: u64) -> Result<bool, c_int> {
         }
         let p = port_ptr((*e).port);
         (*p).deadline = deadline_abs;
+        (*p).leeway = leeway_abs;
         (*p).armed = true;
-        Ok(deadline_abs < *g_timer_next.get())
+        let latest = deadline_abs.saturating_add(leeway_abs).min(u64::MAX - 1);
+        Ok(latest < *g_timer_next.get())
     }
 }
 
 pub fn mk_timer_arm(name: u32, deadline_abs: u64) -> c_int {
-    match arm_timer(name, deadline_abs) {
+    mk_timer_arm_leeway(name, deadline_abs, 0)
+}
+
+pub fn mk_timer_arm_leeway(name: u32, deadline_abs: u64, leeway_abs: u64) -> c_int {
+    match arm_timer(name, deadline_abs, leeway_abs) {
         Ok(true) => kick_timer(),
         Ok(false) => (),
         Err(e) => return e,
@@ -6663,6 +6968,7 @@ pub fn mk_timer_cancel(name: u32, result_time: &mut u64) -> c_int {
         let p = port_ptr((*e).port);
         *result_time = if (*p).armed { (*p).deadline } else { 0 };
         (*p).armed = false;
+        (*p).leeway = 0;
     }
     0
 }
@@ -8423,19 +8729,19 @@ mod tests {
         init(1);
         proc::init_first(1);
         let name = mk_timer_create();
-        assert_eq!(arm_timer(name, 200_000), Ok(true));
+        assert_eq!(arm_timer(name, 200_000, 0), Ok(true));
         {
             let _h = IpcHold::new();
             // SAFETY: emulate a helper about to wait for the first display interval.
             unsafe { *g_timer_next.get() = 200_000 };
         }
-        assert_eq!(arm_timer(name, 200_000), Ok(false));
-        assert_eq!(arm_timer(name, 400_000), Ok(false));
+        assert_eq!(arm_timer(name, 200_000, 0), Ok(false));
+        assert_eq!(arm_timer(name, 400_000, 0), Ok(false));
         let mut when = 0;
         assert_eq!(mk_timer_cancel(name, &mut when), 0);
         assert_eq!(when, 400_000);
-        assert_eq!(arm_timer(name, 100_000), Ok(true));
-        assert_eq!(arm_timer(name, 150_000), Ok(true));
+        assert_eq!(arm_timer(name, 100_000, 0), Ok(true));
+        assert_eq!(arm_timer(name, 150_000, 0), Ok(true));
         assert_eq!(mk_timer_destroy(name), 0);
         become_task(cur_task());
     }
@@ -8687,16 +8993,25 @@ mod tests {
             // SAFETY: the launcher holds the receive right under the IPC lock.
             unsafe {
                 let p = port_ptr((*entry(name)).port);
-                (*p).hook_task = launcher;
+                let lgen = (*task_ptr(launcher)).gen;
+                (*p).hook = ReadyWatch {
+                    next: ptr::null_mut(),
+                    cookie: 77,
+                    task: launcher,
+                    task_gen: lgen,
+                    name,
+                    posted: false,
+                };
                 (*p).context = 123;
                 (*p).seqno = 17;
                 notify(make_notify_ref(port_id(p)), 70, 1);
-                assert!((*p).hook_posted);
+                assert!((*p).hook.posted);
                 let before = (*p).seq.load(Ordering::Relaxed);
                 assert!(copyin(name, 16, &mut id, &mut right));
                 assert_eq!(right, R_RECEIVE);
-                assert_eq!((*p).hook_task, -1);
-                assert!(!(*p).hook_posted);
+                // Dormant launcher watch is preserved across handoff, while recv_task is cleared.
+                assert_eq!((*p).hook.task, launcher);
+                assert_eq!((*p).recv_task, -1);
                 assert_ne!((*p).seq.load(Ordering::Relaxed), before);
                 assert_eq!(((*p).mscount, (*p).seqno, (*p).context), (0, 0, 0));
             }
@@ -8707,16 +9022,28 @@ mod tests {
         let new_name = {
             let _h = IpcHold::new();
             let new_name = insert_in(service, id, right);
-            // SAFETY: model the service registering its knote without starting a watcher thread.
-            unsafe { (*port_ptr(id)).hook_task = service };
+            // SAFETY: model the service registering its knote alongside launcher's dormant watch.
+            unsafe {
+                let p = port_ptr(id);
+                let sgen = (*task_ptr(service)).gen;
+                let w = shm::make::<ReadyWatch>(1);
+                *w = ReadyWatch {
+                    next: (*p).hook.next,
+                    cookie: 88,
+                    task: service,
+                    task_gen: sgen,
+                    name: new_name,
+                    posted: false,
+                };
+                (*p).hook.next = w;
+            }
             new_name
         };
-        // A deferred EV_DELETE from the launcher can still resolve its retained send name.
-        clear_ready_hook(name, 0);
+        // A deferred EV_DELETE from the launcher removes only launcher's own watch, leaving service's intact.
+        clear_ready_hook(name, 77);
         {
             let _h = IpcHold::new();
-            // SAFETY: the service owns the port under the IPC lock.
-            unsafe { assert_eq!((*port_ptr(id)).hook_task, service) };
+            assert_eq!(logged_hook_task(port_ptr(id)), service);
             notify(make_notify_ref(id), 70, 2);
         }
         become_task(service);
@@ -8790,11 +9117,18 @@ mod tests {
                 (*tk).ring_tail = 0;
                 (*tk).ring_overflow = false;
                 (*tk).waiters.store(1, Ordering::Relaxed);
+                let tgen = (*tk).gen;
                 for (idx, id) in [p1, p2, set_id].into_iter().enumerate() {
                     let p = port_ptr(id);
-                    (*p).hook_task = t;
-                    (*p).hook_cookie = 100 + idx as u64;
-                    (*p).hook_posted = false;
+                    (*p).recv_task = t;
+                    (*p).hook = ReadyWatch {
+                        next: ptr::null_mut(),
+                        cookie: 100 + idx as u64,
+                        task: t,
+                        task_gen: tgen,
+                        name: 0,
+                        posted: false,
+                    };
                     (*p).waiters.store(1, Ordering::Relaxed);
                 }
             }
@@ -9013,5 +9347,146 @@ mod tests {
         port_deallocate(p1);
         port_deallocate(p2);
         port_deallocate(pset);
+    }
+
+    #[test]
+    fn dormant_watch_survives_checkin_and_wakes_launcher_on_port_destroyed_rescue() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let launcher = cur_task();
+        let daemon = task_create_for_spawn(2, launcher);
+        assert!(daemon >= 0);
+
+        let service = port_allocate(1);
+        let backup = port_allocate(1);
+        assert_eq!(port_insert_right(service, service, 20), 0);
+        assert_eq!(port_request_notification(service, 69, 0, backup, 21, &mut 0), 0);
+
+        // Install launcher's watch directly under IpcHold (without spawning watch_main).
+        let id = {
+            let _h = IpcHold::new();
+            unsafe {
+                let id = (*entry(service)).port;
+                let p = port_ptr(id);
+                (*p).hook = ReadyWatch {
+                    next: ptr::null_mut(),
+                    cookie: 0xAA,
+                    task: launcher,
+                    task_gen: (*task_ptr(launcher)).gen,
+                    name: service,
+                    posted: false,
+                };
+                id
+            }
+        };
+
+        // Move receive right to daemon (check-in); daemon installs its own watch alongside launcher's.
+        let daemon_name = {
+            let _h = IpcHold::new();
+            let mut moved_id = 0;
+            let mut moved_right = R_NONE;
+            assert!(copyin(service, 16, &mut moved_id, &mut moved_right));
+            assert_eq!((moved_id, moved_right), (id, R_RECEIVE));
+            let dn = insert_in(daemon, moved_id, moved_right);
+            unsafe {
+                let p = port_ptr(id);
+                let w = shm::make::<ReadyWatch>(1);
+                *w = ReadyWatch {
+                    next: (*p).hook.next,
+                    cookie: 0xBB,
+                    task: daemon,
+                    task_gen: (*task_ptr(daemon)).gen,
+                    name: dn,
+                    posted: false,
+                };
+                (*p).hook.next = w;
+            }
+            dn
+        };
+        assert_ne!(daemon_name, 0);
+
+        // Daemon exits: kill_port rescues the port via PORT_DESTROYED, prunes daemon's watch,
+        // and preserves launcher's dormant watch.
+        task_destroy(daemon, 2);
+        {
+            let _h = IpcHold::new();
+            unsafe {
+                let p = port_ptr(id);
+                assert_eq!((*p).hook.task, launcher);
+                assert_eq!((*p).hook.cookie, 0xAA);
+                assert!((*p).hook.next.is_null());
+                // Queue a client request while receive right is in transit to launcher.
+                notify(make_notify_ref(id), 70, 99);
+            }
+        }
+        // Launcher receives PORT_DESTROYED, unpacking R_RECEIVE back to `service`, which triggers
+        // hook_on_arrival and posts `id` to launcher's ring.
+        let mut buf = [0u32; 16];
+        assert_eq!(receive_into(backup, 0, buf.as_mut_ptr() as u64, 64, &mut 0), 0);
+        assert_eq!((buf[5], buf[7]), (69, service));
+        {
+            let _h = IpcHold::new();
+            unsafe {
+                let p = port_ptr(id);
+                assert_eq!((*p).recv_task, launcher);
+                assert!((*p).hook.posted, "hook_on_arrival must post launcher's watch when requests are queued");
+            }
+        }
+    }
+
+    #[test]
+    fn port_destruct_orders_port_destroyed_before_no_senders_before_port_deleted() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let p = port_allocate(1);
+        let notify_port = port_allocate(1);
+        assert_eq!(port_insert_right(p, p, 20), 0); // 1 send right on p
+        assert_eq!(port_request_notification(p, 69, 0, notify_port, 21, &mut 0), 0); // PORT_DESTROYED
+        assert_eq!(port_request_notification(p, 70, 1, notify_port, 21, &mut 0), 0); // NO_SENDERS
+        assert_eq!(port_request_notification(p, 72, 0, notify_port, 21, &mut 0), 0); // DEAD_NAME -> PORT_DELETED on free_name
+
+        assert_eq!(port_destruct(p, -1, 0), 0);
+        let mut ids = [0u32; 3];
+        for slot in &mut ids {
+            let mut buf = [0u32; 16];
+            assert_eq!(receive_into(notify_port, 0, buf.as_mut_ptr() as u64, 64, &mut 0), 0);
+            *slot = buf[5];
+        }
+        assert_eq!(ids, [69, 70, 65]); // PORT_DESTROYED, then NO_SENDERS, then PORT_DELETED
+    }
+
+    #[test]
+    fn mk_timer_leeway_coalesces_wake_ceiling_and_clears_on_cancel() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let t1 = mk_timer_create();
+        let t2 = mk_timer_create();
+        assert_ne!((t1, t2), (0, 0));
+        let now = commpage::absolute_time();
+        assert_eq!(arm_timer(t1, now + 1000, 500), Ok(true));
+        assert_eq!(arm_timer(t2, now + 1200, 0), Ok(true));
+        {
+            let _h = IpcHold::new();
+            let id1 = unsafe { (*entry(t1)).port };
+            let id2 = unsafe { (*entry(t2)).port };
+            let mut next_latest = u64::MAX;
+            assert!(timer_look(id1, now, &mut next_latest));
+            assert_eq!(next_latest, now + 1500);
+            assert!(timer_look(id2, now, &mut next_latest));
+            assert_eq!(next_latest, now + 1200);
+            // At now + 1200 both t1 (deadline now+1000) and t2 (deadline now+1200) fire together.
+            let mut after = u64::MAX;
+            assert!(timer_look(id1, now + 1200, &mut after));
+            assert!(timer_look(id2, now + 1200, &mut after));
+            assert_eq!(after, u64::MAX);
+        }
+        let mut prev = 99;
+        assert_eq!(mk_timer_cancel(t1, &mut prev), 0);
+        assert_eq!(prev, 0);
+        assert_eq!(mk_timer_destroy(t1), 0);
+        assert_eq!(mk_timer_destroy(t2), 0);
     }
 }

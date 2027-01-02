@@ -183,7 +183,7 @@ pub(super) fn register() -> i32 {
     }
     match prev {
         0 => {
-            relay().owner.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire).is_ok();
+            let _ = relay().owner.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire);
         }
         p if p == me => {}
         _ => return kIOReturnBusy,

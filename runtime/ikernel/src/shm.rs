@@ -44,6 +44,21 @@ struct Header {
 static g_hdr: Global<*mut Header> = Global::new(ptr::null_mut());
 static g_base: Global<*mut u8> = Global::new(ptr::null_mut());
 static g_page: AtomicU64 = AtomicU64::new(4096);
+// Shared flag pointing into proc::Table::panel_hidden: while true (app backgrounded),
+// busy-spin loops skip spinning and sleep directly in futex to save power.
+static SPIN_SUPPRESSED: core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicBool> =
+    core::sync::atomic::AtomicPtr::new(ptr::null_mut());
+
+pub fn set_spin_suppressed(flag: *const core::sync::atomic::AtomicBool) {
+    SPIN_SUPPRESSED.store(flag.cast_mut(), Ordering::Release);
+}
+
+#[inline]
+pub fn spin_suppressed() -> bool {
+    let p = SPIN_SUPPRESSED.load(Ordering::Acquire);
+    // SAFETY: set once to a permanent shared-arena AtomicBool in proc::Table, or null.
+    !p.is_null() && unsafe { (*p).load(Ordering::Relaxed) }
+}
 
 fn class_of(n: usize) -> c_int {
     let mut c: usize = 32;
@@ -480,16 +495,15 @@ pub fn init() {
     // SAFETY: p is the valid kArenaSize mapping just returned by mmap.
     unsafe {
         libc::madvise(p, kArenaSize as usize, libc::MADV_DONTDUMP);
-        *g_base.get() = p.cast();
         let hdr = p.cast::<Header>();
-        *g_hdr.get() = hdr;
         hdr.write(Header {
             lock: Lock::new(),
-            bump: 0,
+            bump: (core::mem::size_of::<Header>() as u64 + 63) & !63u64,
             classes: [const { SizeClass { lock: Lock::new(), head: ptr::null_mut() } }; kClasses],
             free_large: ptr::null_mut(),
         });
-        (*hdr).bump = (core::mem::size_of::<Header>() as u64 + 63) & !63u64;
+        *g_base.get() = p.cast();
+        *g_hdr.get() = hdr;
     }
 }
 

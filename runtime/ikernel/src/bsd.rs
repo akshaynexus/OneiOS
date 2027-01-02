@@ -20,7 +20,7 @@ use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, Global};
 use crate::log::{log_on, Log};
-use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
+use crate::sys::{errno, set_errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
     bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents, hostlink, iokit,
@@ -444,8 +444,9 @@ fn private_mic_fifo(st: &libc::stat, uid: uid_t) -> bool {
 fn open_microphone_fifo(flags: c_int, demand: bool) -> Sys {
     let mode = if demand { O_RDWR } else { O_RDONLY };
     unsafe {
-        if !crate::identity::phone()
-            || cbuf(&*crate::g_exe_path.get()) != c"/usr/libexec/audiomxd"
+        let mac = crate::identity::mac();
+        if !(crate::identity::phone() || mac)
+            || !audio_device_allowed(cbuf(&*crate::g_exe_path.get()), mac)
             || flags & O_ACCMODE != mode
             || flags & O_NONBLOCK == 0
         {
@@ -517,6 +518,13 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         let mut creating = lflags & O_CREAT != 0 && access(host_path.as_ptr(), F_OK) != 0;
         let mut image = [0; path::kMax];
         if disk_node(host_path, &mut false, &mut 0, Some(&mut image)) {
+            // A disk is uid 0, group operator (5), mode 0640, and the node opens a file
+            // of the host beside the guest tree: uid 0 may open it, and a member of operator
+            // only for reading.
+            let cr = proc::cred_copy();
+            if cr.euid != 0 && ((lflags & O_ACCMODE) != O_RDONLY || !cr.in_group(5)) {
+                return Sys::fail(d::EACCES_);
+            }
             let image = cbuf(&image);
             let fd = open(image.as_ptr(), (lflags & O_ACCMODE) | O_CLOEXEC);
             ilog!(kPath, "open %s (disk image %s) -> %d", host_path.as_ptr(), image.as_ptr(), fd);
@@ -574,7 +582,7 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
                     return Sys::fail(d::EACCES_);
                 }
                 let fd = open(c"/dev/null".as_ptr(), O_RDONLY | (lflags & O_CLOEXEC));
-                if fd >= 0 && mac {
+                if fd >= 0 && fsevents::active() {
                     if !fsevents::note(fd) {
                         close(fd);
                         return Sys::fail(d::EMFILE_);
@@ -764,14 +772,18 @@ fn do_mmap(a: &[u64]) -> Sys {
             return Sys::fail(d::EINVAL_);
         }
         vm::note_ro_cache_write(addr, len);
-    } else if addr == 0 || !vm::claim_if_free(addr, len) {
-        addr = if anon && vm::is_heap_tag(fd as u32 >> 24) {
-            vm::allocate_heap(len)
-        } else {
-            vm::allocate(len, if addr != 0 { addr } else { vm::kAllocHint }, vm::kPage)
-        };
-        if addr == 0 {
-            return Sys::fail(d::ENOMEM_);
+    } else {
+        let heap = anon && vm::is_heap_tag(fd as u32 >> 24);
+        let preserve_oilpan = vm::preserve_oilpan_reservation(len, prot, heap, anon);
+        if addr == 0 || !vm::claim_reservation(addr, len, preserve_oilpan) {
+            addr = if heap {
+                vm::allocate_heap(len)
+            } else {
+                vm::allocate_reservation(len, if addr != 0 { addr } else { vm::kAllocHint }, vm::kPage, preserve_oilpan)
+            };
+            if addr == 0 {
+                return Sys::fail(d::ENOMEM_);
+            }
         }
     }
     // JavaScriptCore remaps MAP_JIT pages into a writable alias.
@@ -2668,6 +2680,109 @@ fn pthread_registration(addr: u64, app: bool) -> Result<(u32, u32), c_int> {
     Ok((u32::from_ne_bytes(data[24..28].try_into().unwrap()), u32::from_ne_bytes(data[32..36].try_into().unwrap())))
 }
 
+/// XNU's read and write do not inspect the buffer pointer when len is 0.
+/// Linux read(2)/write(2) return EFAULT for an unmapped pointer even at len 0,
+/// so pass a valid host byte while keeping all descriptor checks intact.
+fn unexamined_io_buf() -> *mut c_void {
+    static mut BYTE: u8 = 0;
+    &raw mut BYTE as *mut c_void
+}
+
+fn io_buf(addr: u64, len: usize) -> *mut c_void {
+    if len != 0 {
+        gp(addr)
+    } else {
+        unexamined_io_buf()
+    }
+}
+
+/// Darwin backpatches a file at `offset` even when opened with `O_APPEND`.
+/// Linux `pwrite`/`pwritev` append instead. Use `pwritev2(..., RWF_NOAPPEND)` when
+/// supported, and fall back without mutating the shared open file description flags
+/// or releasing the caller's POSIX record locks.
+unsafe fn positioned_writev(fd: c_int, vec: *const iovec, count: c_int, offset: off_t) -> ssize_t {
+    if offset < 0 {
+        return pwritev(fd, vec, count, offset);
+    }
+    const RWF_NOAPPEND: c_int = 0x20;
+    // Linux pwritev2 takes (fd, vec, vlen, pos_l, pos_h, flags); on 64-bit little-endian
+    // `offset` goes in pos_l and 0 in pos_h.
+    let n = libc::syscall(libc::SYS_pwritev2, fd, vec, count, offset, 0i64, RWF_NOAPPEND) as ssize_t;
+    if n >= 0 || (errno() != EOPNOTSUPP && errno() != ENOSYS) {
+        return n;
+    }
+    let flags = fcntl(fd, F_GETFL);
+    let mut st: libc::stat = zeroed();
+    if flags < 0
+        || (flags & O_APPEND) == 0
+        || (flags & O_ACCMODE) == O_RDONLY
+        || (flags & O_PATH) != 0
+        || fstat(fd, &mut st) != 0
+        || (st.st_mode & S_IFMT) != S_IFREG
+    {
+        return pwritev(fd, vec, count, offset);
+    }
+    // Older host kernel lacks RWF_NOAPPEND: reopen via /proc/self/fd/<fd> in a short-lived
+    // forked helper so closing the temporary descriptor never releases this process's POSIX locks.
+    let mut path_buf = [0u8; 64];
+    let path_str = format!("/proc/self/fd/{fd}\0");
+    path_buf[..path_str.len()].copy_from_slice(path_str.as_bytes());
+    let mode = O_WRONLY | (flags & (O_SYNC | O_DIRECT)) | O_CLOEXEC;
+    let mut pipe_fds = [-1 as c_int; 2];
+    if pipe2(pipe_fds.as_mut_ptr(), O_CLOEXEC) != 0 {
+        return -1;
+    }
+    let pid = libc::fork();
+    if pid < 0 {
+        let e = errno();
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        set_errno(e);
+        return -1;
+    }
+    if pid == 0 {
+        close(pipe_fds[0]);
+        let tmp = open(path_buf.as_ptr().cast(), mode);
+        let res: [isize; 2] = if tmp < 0 {
+            [-1, errno() as isize]
+        } else {
+            let written = pwritev(tmp, vec, count, offset);
+            let err = if written < 0 { errno() as isize } else { 0 };
+            close(tmp);
+            [written, err]
+        };
+        let _ = write(pipe_fds[1], res.as_ptr().cast(), size_of_val(&res));
+        close(pipe_fds[1]);
+        libc::_exit(0);
+    }
+    close(pipe_fds[1]);
+    let mut res = [-1isize, EIO as isize];
+    let mut got = 0usize;
+    let bytes = core::slice::from_raw_parts_mut(res.as_mut_ptr().cast::<u8>(), size_of_val(&res));
+    while got < bytes.len() {
+        let r = read(pipe_fds[0], bytes[got..].as_mut_ptr().cast(), bytes.len() - got);
+        if r < 0 && errno() == EINTR {
+            continue;
+        }
+        if r <= 0 {
+            break;
+        }
+        got += r as usize;
+    }
+    close(pipe_fds[0]);
+    let mut status: c_int = 0;
+    while libc::waitpid(pid, &mut status, 0) < 0 && errno() == EINTR {}
+    if res[0] < 0 {
+        set_errno(res[1] as c_int);
+    }
+    res[0]
+}
+
+unsafe fn positioned_write(fd: c_int, buf: *mut c_void, len: usize, offset: off_t) -> ssize_t {
+    let vec = iovec { iov_base: buf, iov_len: len };
+    positioned_writev(fd, &vec, 1, offset)
+}
+
 /// Snapshot the vector descriptors before inspecting or using any of the buffers.
 fn guest_iovecs(addr: u64, count: c_int) -> Result<Vec<iovec>, c_int> {
     if !(1..=1024).contains(&count) {
@@ -2682,7 +2797,7 @@ fn guest_iovecs(addr: u64, count: c_int) -> Result<Vec<iovec>, c_int> {
     // Linux checks even an empty vector's address. Darwin ignores that base entirely.
     for v in &mut vectors {
         if v.iov_len == 0 {
-            v.iov_base = ptr::null_mut();
+            v.iov_base = unexamined_io_buf();
         }
     }
     Ok(vectors)
@@ -2754,9 +2869,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if watcher != 0 {
                 return fsevents::read_events(watcher, fd, a[1], a[2] as usize);
             }
-            let mut r = read(fd, gp(a[1]), a[2] as usize);
+            let buf = io_buf(a[1], a[2] as usize);
+            let mut r = read(fd, buf, a[2] as usize);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
-                r = read(fd, gp(a[1]), a[2] as usize);
+                r = read(fd, buf, a[2] as usize);
             }
             transfer(fd, false, host(r), 0, 0)
         },
@@ -2768,7 +2884,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            let vector = iovec { iov_base: gp(a[1]), iov_len: a[2] as usize };
+            let buf = io_buf(a[1], a[2] as usize);
+            let vector = iovec { iov_base: buf, iov_len: a[2] as usize };
             if let Some(res) = bsd_net::control_send(fd, &[vector]) {
                 return res;
             }
@@ -2792,9 +2909,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 t[m] = 0;
                 logf!("  write fd %d: %s", fd, t.as_ptr().cast::<c_char>());
             }
-            let mut r = write(fd, gp(a[1]), a[2] as usize);
+            let mut r = write(fd, buf, a[2] as usize);
             if r < 0 && bsd_net::net_lo_reconnect(fd) {
-                r = write(fd, gp(a[1]), a[2] as usize);
+                r = write(fd, buf, a[2] as usize);
             }
             if r < 0 && errno() == EBADF && (a[0] == 1 || a[0] == 2) {
                 // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
@@ -2812,9 +2929,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EFAULT_);
             }
             let fd = a[0] as c_int;
-            let mut r = pread(fd, gp(a[1]), a[2] as usize, a[3] as off_t);
+            let buf = io_buf(a[1], a[2] as usize);
+            let mut r = pread(fd, buf, a[2] as usize, a[3] as off_t);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
-                r = pread(fd, gp(a[1]), a[2] as usize, a[3] as off_t);
+                r = pread(fd, buf, a[2] as usize, a[3] as off_t);
             }
             transfer(fd, false, host(r), 0, 0)
         },
@@ -2823,7 +2941,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EFAULT_);
             }
             let fd = a[0] as c_int;
-            transfer(fd, true, written(fd, pwrite(fd, gp(a[1]), a[2] as usize, a[3] as off_t)), 0, 0)
+            transfer(
+                fd,
+                true,
+                written(fd, positioned_write(fd, io_buf(a[1], a[2] as usize), a[2] as usize, a[3] as off_t)),
+                0,
+                0,
+            )
         },
 
         // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
@@ -2835,14 +2959,20 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            transfer(fd, true, written(fd, write(fd, gp(a[2]), a[3] as usize)), 0, 0)
+            transfer(fd, true, written(fd, write(fd, io_buf(a[2], a[3] as usize), a[3] as usize)), 0, 0)
         },
         B_guarded_pwrite_np => unsafe {
             if a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
                 return Sys::fail(d::EFAULT_);
             }
             let fd = a[0] as c_int;
-            transfer(fd, true, written(fd, pwrite(fd, gp(a[2]), a[3] as usize, a[4] as off_t)), 0, 0)
+            transfer(
+                fd,
+                true,
+                written(fd, positioned_write(fd, io_buf(a[2], a[3] as usize), a[3] as usize, a[4] as off_t)),
+                0,
+                0,
+            )
         },
         B_readv | B_readv_nocancel | B_preadv | B_preadv_nocancel => unsafe {
             let fd = a[0] as c_int;
@@ -2887,7 +3017,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             };
             let cnt = vectors.len() as c_int;
             if matches!(num, B_pwritev | B_pwritev_nocancel) {
-                return transfer(fd, true, written(fd, pwritev(fd, vectors.as_ptr(), cnt, a[3] as off_t)), 0, 0);
+                return transfer(
+                    fd,
+                    true,
+                    written(fd, positioned_writev(fd, vectors.as_ptr(), cnt, a[3] as off_t)),
+                    0,
+                    0,
+                );
             }
             if let Some(res) = bsd_net::control_send(fd, &vectors) {
                 return res;

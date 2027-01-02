@@ -97,6 +97,245 @@ fn sha256(data: &[u8], out: &mut [u8; 32]) {
     }
 }
 
+/// Minimal SHA-1 (FIPS 180-4), for a CodeDirectory signed before SHA-256 was the default.
+fn sha1(data: &[u8], out: &mut [u8; 20]) {
+    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let compress = |blk: &[u8], h: &mut [u32; 5]| {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(blk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
+                _ => (b ^ c ^ d, 0xca62c1d6u32),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    };
+    let mut off = 0;
+    while off + 64 <= data.len() {
+        compress(&data[off..off + 64], &mut h);
+        off += 64;
+    }
+    let mut tail = [0u8; 128];
+    let rem = data.len() - off;
+    tail[..rem].copy_from_slice(&data[off..]);
+    tail[rem] = 0x80;
+    let total = if rem < 56 { 64 } else { 128 };
+    let bits = (data.len() as u64).wrapping_mul(8);
+    tail[total - 8..total].copy_from_slice(&bits.to_be_bytes());
+    compress(&tail[..64], &mut h);
+    if total == 128 {
+        compress(&tail[64..128], &mut h);
+    }
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+}
+
+/// Minimal SHA-384 (FIPS 180-4) for SHA-384 CodeDirectories.
+fn sha384(data: &[u8], out: &mut [u8; 48]) {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+    let mut h: [u64; 8] = [
+        0xcbbb9d5dc1059ed8,
+        0x629a292a367cd507,
+        0x9159015a3070dd17,
+        0x152fecd8f70e5939,
+        0x67332667ffc00b31,
+        0x8eb44a8768581511,
+        0xdb0c2e0d64f98fa7,
+        0x47b5481dbefa4fa4,
+    ];
+    let compress = |blk: &[u8], h: &mut [u64; 8]| {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes(blk[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    };
+    let mut off = 0;
+    while off + 128 <= data.len() {
+        compress(&data[off..off + 128], &mut h);
+        off += 128;
+    }
+    let mut tail = [0u8; 256];
+    let rem = data.len() - off;
+    tail[..rem].copy_from_slice(&data[off..]);
+    tail[rem] = 0x80;
+    let total = if rem < 112 { 128 } else { 256 };
+    let bits = (data.len() as u64).wrapping_mul(8);
+    tail[total - 8..total].copy_from_slice(&bits.to_be_bytes());
+    compress(&tail[..128], &mut h);
+    if total == 256 {
+        compress(&tail[128..256], &mut h);
+    }
+    for (i, word) in h.iter().take(6).enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+    }
+}
+
+/// XNU picks the CodeDirectory a cdhash is taken from by hash strength, not slot order:
+/// SHA-1 (1) < SHA-256 truncated (3) < SHA-256 (2) < SHA-384 (4).
+fn cd_rank(hash_type: u8) -> u32 {
+    match hash_type {
+        1 => 1, // CS_HASHTYPE_SHA1
+        3 => 2, // CS_HASHTYPE_SHA256_TRUNCATED
+        2 => 3, // CS_HASHTYPE_SHA256
+        4 => 4, // CS_HASHTYPE_SHA384
+        _ => 0,
+    }
+}
+
+/// First 20 bytes (CS_CDHASH_LEN) of the CodeDirectory's own hash.
+fn cd_digest(hash_type: u8, data: &[u8], out: &mut [u8; 20]) -> bool {
+    match hash_type {
+        1 => {
+            sha1(data, out);
+            true
+        }
+        2 | 3 => {
+            let mut digest = [0u8; 32];
+            sha256(data, &mut digest);
+            out.copy_from_slice(&digest[..20]);
+            true
+        }
+        4 => {
+            let mut digest = [0u8; 48];
+            sha384(data, &mut digest);
+            out.copy_from_slice(&digest[..20]);
+            true
+        }
+        _ => false,
+    }
+}
+
 struct Sig {
     hash: u32,
     path: [u8; 512],
@@ -256,7 +495,9 @@ fn load(guest_path: &CStr, s: &mut Sig) -> bool {
                     }
                     if let Some(blob) = superblob(&bytes) {
                         s.superblob = blob.to_vec();
-                        let mut best_sha256 = false;
+                        s.has_cdhash = false;
+                        s.cdhash = [0; 20];
+                        let mut best: Option<(u32, u8, &[u8])> = None;
                         for (typ, b) in signature_records(blob) {
                             let magic = be32(b);
                             let blen = b.len();
@@ -277,18 +518,18 @@ fn load(guest_path: &CStr, s: &mut Sig) -> bool {
                                     }
                                     ok = true;
                                 }
-                                if htype == 2 && (!s.has_cdhash || !best_sha256) {
-                                    let mut digest = [0u8; 32];
-                                    sha256(b, &mut digest);
-                                    s.cdhash.copy_from_slice(&digest[..20]);
-                                    s.has_cdhash = true;
-                                    best_sha256 = true;
+                                let rank = cd_rank(htype);
+                                if rank > best.map_or(0, |v| v.0) {
+                                    best = Some((rank, htype, b));
                                 }
                             } else if magic == 0xfade7171 {
                                 s.ents = b.to_vec();
                             } else if magic == 0xfade7172 {
                                 s.der = b.to_vec();
                             }
+                        }
+                        if let Some((_, htype, b)) = best {
+                            s.has_cdhash = cd_digest(htype, b, &mut s.cdhash);
                         }
                     }
                 }
@@ -475,8 +716,8 @@ pub(crate) fn signing_identifier(path: &CStr) -> [u8; 256] {
     sig_of(path).ident
 }
 
-/// Reads the SHA-256 CDHash (first 20 bytes) from a Mach-O `LC_CODE_SIGNATURE` superblob
-/// at `(offset, size)` in `fd`, matching XNU's `executable_cdhash`.
+/// Reads the strongest CDHash (first 20 bytes) from a Mach-O `LC_CODE_SIGNATURE` superblob
+/// at `(offset, size)` in `fd`, matching XNU's `executable_cdhash` hash priority ranking.
 pub fn parse_cdhash_at(fd: c_int, offset: u64, size: u32) -> Option<[u8; 20]> {
     let datasize = size as usize;
     if datasize < 12 || datasize > (32 << 20) {
@@ -490,24 +731,21 @@ pub fn parse_cdhash_at(fd: c_int, offset: u64, size: u32) -> Option<[u8; 20]> {
     if be32(&blob[8..]) > 64 {
         return None;
     }
-    let mut cdhash = [0u8; 20];
-    let mut has_cdhash = false;
-    let mut best_sha256 = false;
+    let mut best: Option<(u32, u8, &[u8])> = None;
     for (typ, b) in signature_records(blob) {
         let magic = be32(b);
         let blen = b.len();
         if magic == 0xfade0c02 && (typ == 0 || (0x1000..0x1005).contains(&typ)) {
             let htype = if blen > 37 { b[37] } else { 0 };
-            if htype == 2 && (!has_cdhash || !best_sha256) {
-                let mut digest = [0u8; 32];
-                sha256(b, &mut digest);
-                cdhash.copy_from_slice(&digest[..20]);
-                has_cdhash = true;
-                best_sha256 = true;
+            let rank = cd_rank(htype);
+            if rank > best.map_or(0, |v| v.0) {
+                best = Some((rank, htype, b));
             }
         }
     }
-    has_cdhash.then_some(cdhash)
+    let (_, htype, b) = best?;
+    let mut cdhash = [0u8; 20];
+    cd_digest(htype, b, &mut cdhash).then_some(cdhash)
 }
 
 /// csops(pid, ops, useraddr, usersize) / csops_audittoken(..., token) (declared in bsd.cpp).
@@ -555,6 +793,9 @@ pub fn csops(_c: &mut Ctx, a: &[u64], with_audit_token: bool) -> Sys {
             if s.has_cdhash {
                 put(&s.cdhash, 0);
             } else {
+                if !s.superblob.is_empty() {
+                    ilog!(kMissing, "csops: CDHASH of %s: no CodeDirectory to hash", gpath.as_ptr());
+                }
                 put(&[0u8; 20], 0);
             }
             Sys::ok(0)
@@ -743,5 +984,69 @@ mod tests {
         let good: [i32; 8] = [-1, 0, 0, 0, 0, 42, 100000, 1];
         assert!(crate::trap::copy_out(page + 64, good.as_ptr().cast(), 32));
         assert_eq!(csops(&mut ctx, &[42, 0, page, 4, page + 64], true), Sys::ok(0));
+    }
+
+    #[test]
+    fn sha1_sha384_and_strongest_cdhash_selection() {
+        let mut s1 = [0u8; 20];
+        sha1(b"abc", &mut s1);
+        assert_eq!(
+            s1,
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c,
+                0xd0, 0xd8, 0x9d
+            ]
+        );
+        let mut s384 = [0u8; 48];
+        sha384(b"abc", &mut s384);
+        assert_eq!(s384[..4], [0xcb, 0x00, 0x75, 0x3f]);
+        assert_eq!(s384[44..], [0x34, 0xc8, 0x25, 0xa7]);
+        // Two-block SHA-384 FIPS vector (112 bytes).
+        let msg = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        sha384(msg, &mut s384);
+        assert_eq!(s384[..4], [0x09, 0x33, 0x0c, 0x33]);
+        assert_eq!(s384[44..], [0x91, 0x74, 0x60, 0x39]);
+
+        assert!(cd_rank(1) < cd_rank(3));
+        assert!(cd_rank(3) < cd_rank(2));
+        assert!(cd_rank(2) < cd_rank(4));
+        assert_eq!(cd_rank(99), 0);
+
+        // Build a SuperBlob with SHA-1 (slot 0), SHA-256 (slot 0x1000), and SHA-384 (slot 0x1001).
+        let make_cd = |htype: u8, tag: u8| {
+            let mut cd = vec![0u8; 44];
+            cd[0..4].copy_from_slice(&0xfade0c02u32.to_be_bytes());
+            cd[4..8].copy_from_slice(&44u32.to_be_bytes());
+            cd[37] = htype;
+            cd[43] = tag;
+            cd
+        };
+        let cd1 = make_cd(1, 1);
+        let cd2 = make_cd(2, 2);
+        let cd4 = make_cd(4, 4);
+        let mut sb = Vec::new();
+        let hdr_len = 12 + 3 * 8;
+        let total = hdr_len + cd1.len() + cd2.len() + cd4.len();
+        sb.extend_from_slice(&0xfade0cc0u32.to_be_bytes());
+        sb.extend_from_slice(&(total as u32).to_be_bytes());
+        sb.extend_from_slice(&3u32.to_be_bytes());
+        sb.extend_from_slice(&0u32.to_be_bytes());
+        sb.extend_from_slice(&(hdr_len as u32).to_be_bytes());
+        sb.extend_from_slice(&0x1000u32.to_be_bytes());
+        sb.extend_from_slice(&((hdr_len + cd1.len()) as u32).to_be_bytes());
+        sb.extend_from_slice(&0x1001u32.to_be_bytes());
+        sb.extend_from_slice(&((hdr_len + cd1.len() + cd2.len()) as u32).to_be_bytes());
+        sb.extend_from_slice(&cd1);
+        sb.extend_from_slice(&cd2);
+        sb.extend_from_slice(&cd4);
+
+        let fd = unsafe { libc::memfd_create(c"cdhash".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        assert_eq!(unsafe { libc::pwrite(fd, sb.as_ptr().cast(), sb.len(), 0) }, sb.len() as isize);
+        let got = parse_cdhash_at(fd, 0, sb.len() as u32).unwrap();
+        unsafe { libc::close(fd) };
+        let mut want = [0u8; 20];
+        assert!(cd_digest(4, &cd4, &mut want));
+        assert_eq!(got, want);
     }
 }
