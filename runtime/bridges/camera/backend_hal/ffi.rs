@@ -9,10 +9,10 @@
 use super::*;
 use crate::cam_log;
 use crate::convert::Yuv;
-use crate::core::{Backend, FrameSink};
+use crate::core::{Backend, FrameSink, LogicalVideoGroup};
 use crate::meta::{
     find as meta_find, set_i32, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_META_BYTE,
-    CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT,
+    CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT, STREAM_USE_CASE_VIDEO_RECORD,
 };
 use crate::msg::{CameraControl, ControlState};
 use crate::util::verbose;
@@ -23,6 +23,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+#[path = "private_capture.rs"]
+mod private_capture;
+#[path = "private_gpu.rs"]
+mod private_gpu;
 
 fn flush_stderr() {
     let _ = std::io::stderr().flush();
@@ -162,7 +167,7 @@ extern "C" fn string_allocator(ctx: *mut c_void, length: i32, out: *mut *mut c_c
     let into = unsafe { &mut *ctx.cast::<Option<Vec<u8>>>() };
     // length counts the terminator; -1 is a null string.
     if length < 0 {
-        *into = Some(Vec::new());
+        *into = None;
         return true;
     }
     if length > 256 {
@@ -245,15 +250,15 @@ impl Parcel for AParcelRef {
         // SAFETY: a live parcel.
         ok(unsafe { AParcel_readBool(self.0, &mut v) }).map(|()| v)
     }
-    fn read_string(&mut self) -> Option<String> {
+    fn read_nullable_string(&mut self) -> Option<Option<String>> {
         let mut into: Option<Vec<u8>> = None;
-        // SAFETY: a live parcel; the allocator fills `into`.
+        // SAFETY: a live parcel; the allocator distinguishes a null field from a real empty String.
         ok(unsafe { AParcel_readString(self.0, (&mut into as *mut Option<Vec<u8>>).cast(), string_allocator) })?;
-        let mut v = into.unwrap_or_default();
+        let Some(mut v) = into else { return Some(None) };
         if v.last() == Some(&0) {
             v.pop();
         }
-        Some(String::from_utf8_lossy(&v).into_owned())
+        Some(Some(String::from_utf8_lossy(&v).into_owned()))
     }
     fn read_bytes(&mut self) -> Option<Vec<u8>> {
         let mut into: Option<Vec<u8>> = None;
@@ -349,7 +354,19 @@ struct Buffer {
     state: BufferState,
 }
 
+#[derive(Default)]
+struct HighresPhoto {
+    shutter: HighresShutter,
+    managed_max: [i32; 2],
+    loaned: Vec<bool>,
+    failed: bool,
+    initial_zoom_milli: u32,
+    preview_started: bool,
+}
+
 struct Stream {
+    split: Option<private_capture::Split>,
+    highres: Option<HighresPhoto>,
     session: *mut AIBinder,
     running: bool,
     submitting: bool,
@@ -374,6 +391,10 @@ struct Stream {
     /// Queue shared by logical and physical results for this session only.
     result_queue: Option<fmq::ResultQueue>,
     physical_id: String,
+    physical_trace: ActivePhysicalTrace,
+    logical_frames: Option<logical_frames::FrameRoles>,
+    last_reported_role: Option<crate::proto::Role>,
+    probe: Option<Box<probe::Audit>>,
     /// Continuously tracked control metadata from CaptureResults.
     ae: ResultAe,
     /// one-shot bitmask for inline/FMQ result metadata logging (bit 0 = FMQ, bit 1 = inline)
@@ -402,6 +423,10 @@ struct Stream {
     /// First frame that could have received the updated controls. Older frames are still in flight.
     ctrl_feedback_from: Option<u32>,
     next_frame: u32,
+    fixed_video: bool,
+    /// Direct fixed-movie buffers awaiting their real SHUTTER (no extra pixel storage).
+    video_join: shutter_join::ShutterJoin<CopyJob>,
+    video_stamp_drops: u64,
     /// the shutter's time of each frame (frame % 64)
     stamps: [(u32, u64); 64],
     sink: Option<Arc<dyn FrameSink>>,
@@ -414,6 +439,23 @@ unsafe impl Send for Stream {}
 impl Stream {
     fn effective_controls(&self) -> ControlState {
         self.caps.exposure_settings(self.locked.manual_defaults(self.controls))
+    }
+
+    /// One-shot AF_TRIGGER (START/CANCEL) must queue IDLE on the next capture.
+    fn queue_af_idle_reset(&mut self, settings: &[u8]) {
+        if self.pending_af_idle_reset && !settings.is_empty() {
+            self.pending_af_idle_reset = false;
+            self.controls.af_trigger = 0;
+            if let Some(idle_settings) = build_control_settings_with_caps(
+                &self.base_settings,
+                &self.effective_controls(),
+                self.torch_level,
+                &self.caps,
+                true,
+            ) {
+                self.settings = idle_settings;
+            }
+        }
     }
 
     /// Decide only on the preview submission path. No callback, control
@@ -470,6 +512,8 @@ impl Stream {
 }
 
 static STREAM: Mutex<Stream> = Mutex::new(Stream {
+    split: None,
+    highres: None,
     session: null_mut(),
     running: false,
     submitting: false,
@@ -487,6 +531,10 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     stills: StillPlan::new(),
     result_queue: None,
     physical_id: String::new(),
+    physical_trace: ActivePhysicalTrace::new(),
+    logical_frames: None,
+    last_reported_role: None,
+    probe: None,
     ae: ResultAe::new(),
     results_said: 0,
     flushed: 0,
@@ -515,6 +563,9 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     locked: ResultAe::new(),
     ctrl_feedback_from: None,
     next_frame: 0,
+    fixed_video: false,
+    video_join: shutter_join::ShutterJoin::new(),
+    video_stamp_drops: 0,
     stamps: [(u32::MAX, u64::MAX); 64],
     sink: None,
 });
@@ -545,8 +596,11 @@ fn handle_of(buffer: *mut AHardwareBuffer) -> Option<NativeHandle> {
 }
 
 struct CopyJob {
+    frame: u32,
+    highres: bool,
     raw: Option<[u8; crate::proto::OC_RAW_HEADER_BYTES]>,
     feedback: u32,
+    zoom_milli: u32,
     buffer: usize,
     index: usize,
     width: usize,
@@ -554,6 +608,133 @@ struct CopyJob {
     sink: Option<Arc<dyn FrameSink>>,
     time: u64,
     still: Option<(i32, u32)>,
+}
+
+// A returned preview buffer remains held in its original pool slot until paired, expired, or stopped.
+fn release_uncopied(buffers: &mut [Buffer], job: CopyJob) {
+    if let Some(b) = buffers.get_mut(job.index) {
+        if b.buffer as usize == job.buffer {
+            b.state.held = false;
+        }
+    }
+}
+
+fn discard_join(st: &mut Stream) {
+    let Stream { video_join, buffers, .. } = st;
+    for job in video_join.reset() {
+        release_uncopied(buffers, job);
+    }
+}
+
+// Publish exact Video and logical Photo in stream result order, never block a binder callback waiting for
+// its matching SHUTTER, and never manufacture a timestamp. The timeout runs even if callbacks cease.
+fn deliver_joined() {
+    use shutter_join::{Evidence, Poll};
+    let mut st = stream();
+    while st.running {
+        let photo = !st.fixed_video && st.logical_frames.is_some();
+        let Stream { video_join, logical_frames, highres, .. } = &mut *st;
+        match video_join.poll_evidence(std::time::Instant::now(), |f, job| {
+            if job.still.is_some() && highres.as_ref().is_some_and(|h| !h.shutter.preview_verified(f)) {
+                Evidence::MissingStill
+            } else if logical_frames.as_ref().is_none_or(|l| if photo { l.role(f).is_some() } else { l.reported(f) }) {
+                Evidence::Ready
+            } else if !photo {
+                Evidence::MissingOptional
+            } else if job.still.is_some() {
+                Evidence::MissingStill
+            } else {
+                Evidence::MissingPreview
+            }
+        }) {
+            Poll::Ready(mut job, stamp) => {
+                if let Some(results) = st.logical_frames.as_ref() {
+                    let actual = results.role(job.frame);
+                    job.zoom_milli = results.zoom_milli(job.frame);
+                    if let Some(role) = actual {
+                        job.feedback |= (role as u32) << 12;
+                    }
+                    if actual.is_some() && (actual != st.last_reported_role || job.still.is_some()) {
+                        cam_log!(
+                            "hal: logical member on returned frame={} sensor_ns={} parent={:?} role={:?} still_tag={:?}",
+                            job.frame,
+                            stamp,
+                            st.active_id,
+                            actual, job.still.map(|(_,tag)|tag)
+                        );
+                        st.last_reported_role = actual;
+                    }
+                }
+                if job.highres {
+                    let qualified = st.still.is_some_and(|(w, h)| {
+                        crate::msg::highres_photo_frame_allowed(
+                            (w as u32, h as u32),
+                            (job.feedback >> 12) & 0xf,
+                            job.zoom_milli,
+                            job.still.is_some(),
+                        )
+                    });
+                    if !qualified {
+                        release_uncopied(&mut st.buffers, job);
+                        stream_error(st, libc::EPROTO);
+                        return;
+                    }
+                    let highres = st.highres.as_mut().expect("highres job");
+                    // Start settings are not a result. Drop any old/unknown
+                    // initial zoom until this exact logical request is observed.
+                    if !highres.preview_started {
+                        if job.still.is_some() {
+                            release_uncopied(&mut st.buffers, job);
+                            stream_error(st, libc::EPROTO);
+                            return;
+                        }
+                        if job.zoom_milli != highres.initial_zoom_milli {
+                            release_uncopied(&mut st.buffers, job);
+                            WAKE.notify_all();
+                            continue;
+                        }
+                        highres.preview_started = true;
+                    }
+                    if job.still.is_some() {
+                        highres.shutter.delivered = true;
+                    }
+                }
+                st.copying += 1;
+                job.time = stamp;
+                drop(st);
+                if job.still.is_some() {
+                    dispatch_still_copy(job);
+                } else {
+                    copy_out(job);
+                }
+                st = stream();
+            }
+            Poll::Expired(job) => {
+                st.video_stamp_drops += 1;
+                let lost_still = photo && job.still.is_some();
+                if lost_still || (photo && st.video_stamp_drops == 1) {
+                    cam_log!(
+                        "hal: logical Photo missing same-frame member or SHUTTER at {} tag={:?}",
+                        job.frame,
+                        job.still
+                    );
+                }
+                release_uncopied(&mut st.buffers, job);
+                WAKE.notify_all();
+                // A partial preview is only a dropped frame; a lost tagged shutter must revoke.
+                if lost_still {
+                    stream_error(st, libc::EPROTO);
+                    return;
+                }
+            }
+            Poll::Wait(Some(left)) => {
+                st = WAKE.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+            }
+            Poll::Wait(None) => {
+                st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
 }
 
 fn still_thread_on() -> bool {
@@ -597,7 +778,7 @@ fn dispatch_still_copy(job: CopyJob) {
 /// Locks `job.buffer`, converts and delivers it to the ring (preview or still lane), unlocks, and releases
 /// buffer ownership (`held = false`, `copying -= 1`) back to the request thread.
 fn copy_out(job: CopyJob) {
-    let CopyJob { buffer, index, width, height, sink, time, still, feedback, raw } = job;
+    let CopyJob { buffer, index, width, height, sink, time, still, feedback, zoom_milli, raw, highres, .. } = job;
     let buffer = buffer as *mut AHardwareBuffer;
     let lock_err = if let Some(header) = raw {
         let result = with_raw_buffer(buffer, width, height, |ptr, len, stride| {
@@ -623,11 +804,31 @@ fn copy_out(job: CopyJob) {
             let uv_stride = p[1].row_stride as usize;
             let uv_step = p[1].pixel_stride as usize;
             let valid_strides = y_stride >= width && uv_step >= 1 && uv_stride >= (width / 2) * uv_step;
+            let exact = !highres || {
+                // SAFETY: the held, CPU-locked buffer remains live until unlock.
+                let desc = unsafe {
+                    let mut desc = std::mem::MaybeUninit::uninit();
+                    AHardwareBuffer_describe(buffer, desc.as_mut_ptr());
+                    desc.assume_init()
+                };
+                desc.width as usize == width
+                    && desc.height as usize == height
+                    && desc.layers == 1
+                    && desc.format == FORMAT_YCBCR_420_888 as u32
+                    && planes.count == 3
+                    && p[0].pixel_stride == 1
+                    && p[1].row_stride == p[2].row_stride
+                    && p[1].pixel_stride == p[2].pixel_stride
+                    && matches!(uv_step, 1 | 2)
+                    && y_stride <= width + 4096
+                    && uv_stride <= width + 4096
+            };
             if planes.count >= 3
                 && !p[0].data.is_null()
                 && !p[1].data.is_null()
                 && !p[2].data.is_null()
                 && valid_strides
+                && exact
             {
                 // SAFETY: the locked buffer's planes, as gralloc describes them, valid until the unlock.
                 let picture = unsafe {
@@ -635,8 +836,10 @@ fn copy_out(job: CopyJob) {
                 };
                 if let Some(sink) = &sink {
                     match still {
-                        Some((bias_milli, tag)) => sink.still(&picture, time, bias_milli, tag),
-                        None => sink.frame_with_feedback(&picture, time, feedback),
+                        Some((bias_milli, tag)) => {
+                            sink.still_with_zoom(&picture, time, bias_milli, tag, (feedback >> 12) & 0xf, zoom_milli)
+                        }
+                        None => sink.frame_with_zoom(&picture, time, feedback, zoom_milli),
                     }
                 }
             } else {
@@ -646,13 +849,18 @@ fn copy_out(job: CopyJob) {
                 ));
             }
             // SAFETY: as above.
-            unsafe { AHardwareBuffer_unlock(buffer, null_mut()) };
+            let unlock_rc = unsafe { AHardwareBuffer_unlock(buffer, null_mut()) };
+            if highres && unlock_rc != 0 {
+                lock_err = Some(format!("AHardwareBuffer_unlock returned {unlock_rc}"));
+            }
         } else {
             lock_err = Some(format!("AHardwareBuffer_lockPlanes returned {lock_rc}"));
         }
         lock_err
     };
     let mut st = stream();
+    let highres_failed = highres && lock_err.is_some();
+    let lost_photo = lock_err.is_some() && still.is_some() && st.logical_frames.is_some();
     if let Some(err) = lock_err {
         if !st.lock_err_logged {
             st.lock_err_logged = true;
@@ -661,10 +869,13 @@ fn copy_out(job: CopyJob) {
         }
     }
     st.copying -= 1;
-    if index < st.buffers.len() && st.buffers[index].buffer == buffer {
+    if !highres_failed && index < st.buffers.len() && st.buffers[index].buffer == buffer {
         st.buffers[index].state.held = false;
     }
     WAKE.notify_all();
+    if lost_photo || highres_failed {
+        stream_error(st, libc::EIO);
+    }
 }
 
 /// Check RAW_SENSOR allocation and CPU accessibility before accepting a stream.
@@ -716,9 +927,72 @@ fn with_raw_buffer(
 /// Releases the STREAM lock while locking/converting/unlocking the AHardwareBuffer so binder callbacks
 /// (shutter timestamps, buffer requests) are not blocked during frame conversion.
 fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
+    if st.highres.is_some() {
+        let active = st.running;
+        let known = matches!(r.stream, 0 | STILL_STREAM);
+        if !known || !r.fence_ready {
+            stream_error(st, libc::EPROTO);
+            return;
+        }
+        if active
+            && r.result
+            && !st.highres.as_mut().expect("active highres").shutter.result(r.frame, r.stream, r.picture)
+        {
+            stream_error(st, libc::EIO);
+            return;
+        }
+        if r.id == 0 && !r.picture && r.result {
+            if active {
+                if r.stream != 0 || st.highres.as_ref().expect("active highres").shutter.frame != Some(r.frame) {
+                    stream_error(st, libc::EPROTO);
+                    return;
+                }
+                st.inflight = st.inflight.saturating_sub(1);
+                WAKE.notify_all();
+                cam_log!("hal: highres shutter frame={} preview dropped; awaiting still", r.frame);
+            }
+            return;
+        }
+        let index = usize::try_from(r.id).ok().and_then(|id| id.checked_sub(1));
+        let valid = index.is_some_and(|i| {
+            st.highres.as_ref().expect("active highres").loaned.get(i) == Some(&true)
+                && st.buffers.get(i).is_some_and(|b| b.state.held && b.state.stream == r.stream)
+        });
+        if !valid {
+            stream_error(st, libc::EPROTO);
+            return;
+        }
+        st.highres.as_mut().expect("active highres").loaned[index.expect("validated index")] = false;
+    }
+    if st.split.is_some() {
+        return private_capture::returned(st, r);
+    }
     let ours = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1);
     // A buffer with an id that is not ours, or not the one its request carried: the request's own, on its stream.
     let by_slot = st.frame_slots.iter().position(|&(f, s, _)| f == r.frame && s == r.stream);
+    if r.result
+        && r.picture
+        && st.logical_frames.is_some()
+        && !st.fixed_video
+        && !ours.is_some_and(|i| {
+            let b = &st.buffers[i];
+            b.state.held
+                && b.state.stream == r.stream
+                && match by_slot {
+                    Some(slot) => st.frame_slots[slot].2 == i,
+                    None => {
+                        if r.stream == STILL_STREAM {
+                            st.still_hal_buffers
+                        } else {
+                            st.hal_buffers
+                        }
+                    }
+                }
+        })
+    {
+        stream_error(st, libc::EPROTO);
+        return;
+    }
     let index = match (ours, by_slot) {
         (Some(i), Some(slot)) if st.frame_slots[slot].2 == i => Some(i),
         (_, Some(slot)) if r.result => {
@@ -763,6 +1037,10 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
     }
     let still_req = if is_still { st.stills.done(r.frame) } else { None };
     if is_still && still_req.is_none() {
+        if st.highres.is_some() && r.result && st.running {
+            stream_error(st, libc::EPROTO);
+            return;
+        }
         st.buffers[index].state.held = false;
         WAKE.notify_all();
         return;
@@ -770,11 +1048,23 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
     if let (Some((_, tag)), false) = (still_req, r.picture) {
         cam_log!("hal: still {tag} lost: frame {}'s still buffer came back without a picture", r.frame);
         flush_stderr();
+        if st.logical_frames.is_some() && !st.fixed_video {
+            st.buffers[index].state.held = false;
+            stream_error(st, libc::EIO);
+            return;
+        }
     }
     let b = &st.buffers[index];
     if r.picture && st.running && b.state.held {
         let stamp = st.stamps[(r.frame % 64) as usize];
-        let time = if stamp.0 == r.frame && stamp.1 != 0 { stamp.1 } else { crate::util::monotonic_ns() };
+        let fixed = (st.fixed_video && !is_still) || st.logical_frames.is_some();
+        let time = if fixed {
+            0 // Unpublished: only deliver_joined can set a real sensor PTS on this lane.
+        } else if stamp.0 == r.frame && stamp.1 != 0 {
+            stamp.1
+        } else {
+            crate::util::monotonic_ns()
+        };
         let buffer = b.buffer as usize;
         let (width, height) = match (still_req, st.still) {
             (Some(_), Some(size)) => size,
@@ -787,9 +1077,35 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
         });
         // Keep `held = true` and bump `copying` so neither submit()/CALLBACK_REQUEST_BUFFERS nor teardown()
         // reuses or releases this AHardwareBuffer until the copy + unlock finishes.
+        let job = CopyJob {
+            frame: r.frame,
+            highres: st.highres.is_some(),
+            buffer,
+            index,
+            width,
+            height,
+            sink,
+            time,
+            still: still_req,
+            feedback,
+            raw,
+            zoom_milli: 0,
+        };
+        if fixed {
+            if let Err(job) = st.video_join.submit(r.frame, job, std::time::Instant::now()) {
+                st.video_stamp_drops += 1;
+                let lost = job.still.is_some();
+                release_uncopied(&mut st.buffers, job);
+                if lost {
+                    stream_error(st, libc::EIO);
+                    return;
+                }
+            }
+            WAKE.notify_all();
+            return;
+        }
         st.copying += 1;
         drop(st);
-        let job = CopyJob { buffer, index, width, height, sink, time, still: still_req, feedback, raw };
         if still_req.is_some() {
             dispatch_still_copy(job);
         } else {
@@ -803,7 +1119,7 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
 
 /// The provider sends the earliest focus results through the metadata
 /// queue. A failed read invalidates its cursor for the rest of this session.
-fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
+fn result_meta(frame: u32, physical: Option<&str>, partial: Option<u32>, fmq: i64, inline: &[u8]) {
     let mut st = stream();
     let mut queued = None;
     if fmq != 0 {
@@ -818,6 +1134,10 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
             }
         }
     }
+    if st.split.is_some() && st.running && fmq != 0 && queued.is_none() && inline.is_empty() {
+        cam_log!("hal: PRIVATE result metadata queue failed frame={frame} physical={physical:?} expected_bytes={fmq}");
+        return private_capture::fail(st, "PRIVATE result metadata queue unreadable", libc::EPROTO);
+    }
     // Drain every physical record above. Only meter the selected lens.
     if physical.is_some_and(|id| id.is_empty() || id != st.physical_id) {
         return;
@@ -826,12 +1146,30 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
     if meta.is_empty() {
         return;
     }
+    private_capture::note_meta(&st, "result-metadata", frame, physical, partial, meta);
     if fmq == 0 && st.results_said & 2 == 0 {
         st.results_said |= 2;
         if verbose() != 0 {
             cam_log!("hal: result metadata inline from frame {frame} ({} bytes)", meta.len());
         }
     }
+    if st.running {
+        if let Some(group) = st.logical_frames.as_mut() {
+            group.observe(frame, physical, meta);
+            WAKE.notify_all();
+        }
+        if let Some(probe) = st.probe.as_mut() {
+            probe.active(frame, physical, meta);
+            WAKE.notify_all();
+        }
+    }
+    // Never confuse the configured physical output with the HAL's independently
+    // reported primary for its logical output. Only a top-level result is eligible.
+    let observed = if verbose() != 0 && st.running {
+        st.physical_trace.observe(frame, physical, meta).map(|id| (st.active_id.clone(), st.physical_id.clone(), id))
+    } else {
+        None
+    };
     st.ae.update_from_metadata(frame, meta);
     if let Some(sensor) = st.raw_sensor.as_mut() {
         sensor.update(frame, meta);
@@ -870,6 +1208,12 @@ fn result_meta(frame: u32, physical: Option<&str>, fmq: i64, inline: &[u8]) {
             st.ae.zoom_ratio
         );
     }
+    drop(st);
+    if let Some((parent, bound, observed)) = observed {
+        cam_log!(
+            "hal: lens-result frame={frame} parent={parent:?} output_binding={bound:?} logical_active_physical={observed:?}"
+        );
+    }
 }
 
 use crate::backend_ndk::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
@@ -884,7 +1228,12 @@ fn reply_ok(out: *mut AParcel) {
 }
 
 /// The stream's end by itself: the sink's error, outside the lock.
-fn stream_error(st: MutexGuard<'_, Stream>, errno: i32) {
+fn stream_error(mut st: MutexGuard<'_, Stream>, errno: i32) {
+    if let Some(highres) = st.highres.as_mut() {
+        highres.failed = true;
+        st.submitting = false;
+        WAKE.notify_all();
+    }
     let sink = if st.running { st.sink.clone() } else { None };
     drop(st);
     if let Some(s) = sink {
@@ -897,18 +1246,63 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
     let mut p = AParcelRef(input.cast_mut());
     match code.wrapping_sub(FIRST_CALL_TRANSACTION) {
         CALLBACK_NOTIFY => {
-            for m in read_notify(&mut p) {
+            let (strict, highres) = {
+                let st = stream();
+                (st.split.is_some(), st.highres.is_some())
+            };
+            let notes = if strict || highres {
+                let Some(notes) = read_notify_strict(&mut p) else {
+                    if highres {
+                        stream_error(stream(), libc::EPROTO);
+                    } else {
+                        private_capture::fail(stream(), "malformed PRIVATE notify parcel", libc::EPROTO);
+                    }
+                    reply_ok(out);
+                    return STATUS_OK;
+                };
+                notes
+            } else {
+                read_notify(&mut p)
+            };
+            for m in notes {
                 match m {
-                    Notify::Shutter { frame, time } => stream().stamps[(frame % 64) as usize] = (frame, time),
-                    Notify::Error { frame, code } => {
+                    Notify::Shutter { frame, time } => {
+                        let mut st = stream();
+                        st.stamps[(frame % 64) as usize] = (frame, time);
+                        if st.running && (st.fixed_video || st.logical_frames.is_some()) {
+                            if let Some(split) = st.split.as_mut() {
+                                split.note_shutter(frame, time);
+                                if frame < 8 {
+                                    cam_log!("hal: PRIVATE shutter frame={frame} sensor_time={time}");
+                                }
+                            }
+                            st.video_join.shutter(frame, time);
+                            WAKE.notify_all();
+                        }
+                        if let Some(probe) = st.probe.as_mut() {
+                            probe.shutter(frame, time);
+                        }
+                    }
+                    Notify::Error { frame, stream: error_stream, code } => {
                         let mut st = stream();
                         if code != 1 && !st.running {
                             st.flushed = st.flushed.saturating_add(1);
                             continue;
                         }
+                        if st.highres.as_mut().is_some_and(|h| {
+                            u32::try_from(frame).is_ok_and(|f| h.shutter.notify(f, error_stream, code))
+                        }) {
+                            WAKE.notify_all();
+                            continue;
+                        }
+                        if st.split.is_some() {
+                            cam_log!("hal: PRIVATE notify ERROR frame={frame} stream={error_stream} hal_error_code={code} (1 device, 2 request, 3 result, 4 buffer); next_frame={}", st.next_frame);
+                            private_capture::fail(st, "provider notified a capture error", libc::EIO);
+                            continue;
+                        }
                         drop(st);
                         cam_log!("hal: error {code} for frame {frame} (1 device, 2 request, 3 result, 4 buffer)");
-                        if code == 1 {
+                        if code == 1 || highres {
                             stream_error(stream(), libc::EIO);
                         }
                     }
@@ -917,27 +1311,151 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             reply_ok(out);
         }
         CALLBACK_RESULT => {
-            read_results_with_physical(&mut p, true, &mut result_meta, &mut |r| buffer_done(stream(), r));
+            let split = {
+                let st = stream();
+                st.split.as_ref().map(|s| !st.running && s.extended_drain())
+            };
+            let mut done = |r| buffer_done(stream(), r);
+            if let Some(extended_drain) = split {
+                if !read_split_results(&mut p, &mut result_meta, &mut done, extended_drain) {
+                    private_capture::fail(stream(), "malformed PRIVATE capture result parcel", libc::EPROTO);
+                }
+            } else if stream().highres.is_some() {
+                if !read_split_results(&mut p, &mut result_meta, &mut done, false) {
+                    stream_error(stream(), libc::EPROTO);
+                }
+            } else {
+                read_results_with_physical(
+                    &mut p,
+                    true,
+                    &mut |f, id, size, bytes| result_meta(f, id, None, size, bytes),
+                    &mut done,
+                );
+            }
             reply_ok(out);
         }
         CALLBACK_REQUEST_BUFFERS => {
             // The HAL asks for buffers itself (HAL buffer management): every free buffer of ours may go out.
-            let requests = read_buffer_requests(&mut p);
+            let st = stream();
+            let private = st.split.is_some();
+            let highres = st.highres.is_some();
             reply_ok(out);
-            let mut st = stream();
+            let requests = if private || highres {
+                let Some(rows) = read_buffer_requests_strict(&mut p) else {
+                    if highres {
+                        stream_error(st, libc::EPROTO);
+                    } else if st.running {
+                        private_capture::fail(st, "malformed PRIVATE requestStreamBuffers parcel", libc::EPROTO);
+                    }
+                    let mut reply = AParcelRef(out);
+                    reply.write_i32(3); // BufferRequestStatus::FAILED_ILLEGAL_ARGUMENT
+                    reply.write_i32(0);
+                    return STATUS_OK;
+                };
+                rows
+            } else {
+                read_buffer_requests(&mut p)
+            };
+            let mut st = private_capture::await_loan_room(st, &requests);
+            if st.split.as_ref().is_some_and(|s| !s.failed)
+                && st.running
+                && !private_capture::allow_loan(&st, &requests)
+            {
+                cam_log!("hal: PRIVATE invalid managed request rows={requests:?} next_frame={}", st.next_frame);
+                private_capture::fail(st, "malformed or unscheduled stream buffer request", libc::EPROTO);
+                let mut reply = AParcelRef(out);
+                reply.write_i32(3); // BufferRequestStatus::FAILED_ILLEGAL_ARGUMENT
+                reply.write_i32(0); // no buffers granted
+                return STATUS_OK;
+            }
             let handles: Vec<Option<NativeHandle>> =
                 st.buffers.iter().map(|b| if b.state.sent { None } else { handle_of(b.buffer) }).collect();
-            let running = st.running;
+            let running = st.running && private_capture::allow_loan(&st, &requests);
+            if running && !private_capture::valid_pool(&st, &handles) {
+                private_capture::fail(st, "PRIVATE gralloc handle or slot ownership changed", libc::EPROTO);
+                return -libc::EPROTO;
+            }
             let mut states: Vec<BufferState> = st.buffers.iter().map(|b| b.state).collect();
-            write_buffer_replies(&mut AParcelRef(out), &requests, running, &mut states, |i| handles[i].as_ref());
+            if private {
+                let limits = private_capture::managed_limits(&st);
+                let status =
+                    write_buffer_replies_private(&mut AParcelRef(out), &requests, running, &limits, &mut states, |i| {
+                        handles[i].as_ref()
+                    });
+                private_capture::note_loans(&mut st, &requests, &states, running, status);
+            } else if let Some(h) = st.highres.as_ref() {
+                if !running || !st.submitting || h.failed {
+                    let mut reply = AParcelRef(out);
+                    reply.write_i32(2); // FAILED_CONFIGURING: no more loans during start/stop/failure
+                    reply.write_i32(0);
+                    return STATUS_OK;
+                }
+                let limits: Vec<_> = [0, STILL_STREAM]
+                    .iter()
+                    .enumerate()
+                    .map(|(lane, &stream)| {
+                        let held = st
+                            .buffers
+                            .iter()
+                            .zip(&h.loaned)
+                            .filter(|(b, loaned)| b.state.stream == stream && **loaned)
+                            .count() as i32;
+                        (stream, h.managed_max[lane], held)
+                    })
+                    .collect();
+                let running = running && st.submitting && !h.failed;
+                let status =
+                    write_buffer_replies_private(&mut AParcelRef(out), &requests, running, &limits, &mut states, |i| {
+                        handles[i].as_ref()
+                    });
+                let given: Vec<_> = states
+                    .iter()
+                    .zip(&st.buffers)
+                    .enumerate()
+                    .filter_map(|(i, (new, old))| (new.held && !old.state.held).then_some(i))
+                    .collect();
+                for i in given {
+                    st.highres.as_mut().expect("active highres").loaned[i] = true;
+                }
+                if running && requests.iter().any(|&(id, want)| id == STILL_STREAM && want > 1) {
+                    for (b, state) in st.buffers.iter_mut().zip(states) {
+                        b.state = state;
+                    }
+                    stream_error(st, libc::ENOSPC);
+                    return STATUS_OK;
+                }
+                if running && status == 3 {
+                    stream_error(st, libc::EPROTO);
+                    return STATUS_OK;
+                }
+            } else {
+                write_buffer_replies(&mut AParcelRef(out), &requests, running, &mut states, |i| handles[i].as_ref());
+            }
+            if !private_capture::managed_loans(&mut st, &states) {
+                private_capture::fail(st, "HAL requested a buffer still held by a consumer", libc::EPROTO);
+                return -libc::EPROTO; // never deliver an ambiguous buffer parcel as a successful callback
+            }
             for (b, s) in st.buffers.iter_mut().zip(states) {
                 b.state = s;
             }
         }
         CALLBACK_RETURN_BUFFERS => {
-            read_returned(&mut p, &mut |r| {
-                buffer_done(stream(), r);
-            });
+            let (private, highres) = {
+                let st = stream();
+                (st.split.is_some(), st.highres.is_some())
+            };
+            let mut done = |r| buffer_done(stream(), r);
+            if private || highres {
+                if !read_returned_strict(&mut p, &mut done) {
+                    if highres {
+                        stream_error(stream(), libc::EPROTO);
+                    } else {
+                        private_capture::fail(stream(), "malformed PRIVATE return buffers parcel", libc::EPROTO);
+                    }
+                }
+            } else {
+                read_returned(&mut p, &mut done);
+            }
             reply_ok(out);
         }
         METHOD_INTERFACE_VERSION => {
@@ -991,6 +1509,15 @@ fn still_buffer_free(st: &Stream) -> bool {
     if st.still.is_none() {
         return false;
     }
+    if let Some(h) = st.highres.as_ref() {
+        return st.stills.inflight() == 0
+            && st
+                .buffers
+                .iter()
+                .zip(&h.loaned)
+                .filter(|(b, _)| b.state.stream == STILL_STREAM)
+                .all(|(b, loaned)| !b.state.held || *loaned);
+    }
     let ours = st.buffers.iter().filter(|b| b.state.stream == STILL_STREAM);
     if st.still_hal_buffers {
         return st.stills.inflight() < ours.count().max(1);
@@ -1012,6 +1539,12 @@ fn submit() {
             // With the HAL's own buffer management a failed request returns no buffer: after a second without one,
             // the count of requests in flight starts again.
             if timeout.timed_out() && st.hal_buffers {
+                if st.highres.is_some() {
+                    if st.submitting {
+                        stream_error(st, libc::ETIMEDOUT);
+                    }
+                    return;
+                }
                 st.inflight = 0;
             }
             continue;
@@ -1020,37 +1553,41 @@ fn submit() {
         st.next_frame += 1;
         st.inflight += 1;
         let still_req = st.take_still(frame);
+        if still_req.is_some() && st.highres.as_mut().is_some_and(|h| !h.shutter.arm(frame)) {
+            stream_error(st, libc::EPROTO);
+            return;
+        }
         // The settings go with the first request and whenever controls/torch change (empty = as the request before);
         // a buffer's handle only on its first trip. One-shot AF_TRIGGER (START/CANCEL) queues an IDLE reset for the
         // very next request so autofocus does not re-trigger on every frame.
         let mut settings = std::mem::take(&mut st.settings);
         if let Some((bias_milli, _)) = still_req {
-            if let Some((photo, restore)) = still_and_restore(
+            let photo_pair = still_and_restore(
                 &st.base_settings,
                 &st.still_settings,
                 st.effective_controls(),
                 st.torch_level,
                 &st.caps,
                 bias_milli,
-            ) {
+            );
+            if st.logical_frames.is_some()
+                && !photo_pair.as_ref().is_some_and(|(photo, restore)| {
+                    st.controls.zoom_ratio.is_some_and(|z| {
+                        [photo, restore].iter().all(|m| probe::logical_zoom_exact(m, z, st.caps.active_array))
+                    })
+                })
+            {
+                st.submitting = false;
+                stream_error(st, libc::EPROTO);
+                return;
+            }
+            if let Some((photo, restore)) = photo_pair {
                 settings = photo;
                 cam_log!("hal: still request frame {frame} processing {:?}", quality::reported(&settings));
                 st.settings = restore;
             }
         }
-        if st.pending_af_idle_reset && !settings.is_empty() {
-            st.pending_af_idle_reset = false;
-            st.controls.af_trigger = 0;
-            if let Some(idle_settings) = build_control_settings_with_caps(
-                &st.base_settings,
-                &st.effective_controls(),
-                st.torch_level,
-                &st.caps,
-                true,
-            ) {
-                st.settings = idle_settings;
-            }
-        }
+        st.queue_af_idle_reset(&settings);
         if let Some(b) = buffer {
             // Before the call: its result can come back before processCaptureRequest returns.
             st.frame_slots.retain(|&(_, _, i)| i != b);
@@ -1095,6 +1632,17 @@ fn submit() {
             })
         };
         st = stream();
+        if st.logical_frames.is_some()
+            && reply.as_ref().is_some_and(|r| !accepted_single_request(&mut AParcelRef(r.0 .0)))
+        {
+            // Binder success alone cannot confirm the settings or even the request.
+            // A malformed count leaves ownership unclear: stop submitting, and hold
+            // buffers until the regular helper error path flushes/closes the session.
+            cam_log!("hal: logical request {frame}: missing or inconsistent accepted-request count (expected 1)");
+            st.submitting = false;
+            stream_error(st, libc::EPROTO);
+            return;
+        }
         if let Some(b) = buffer {
             st.buffers[b].state.sent = true;
         }
@@ -1782,8 +2330,25 @@ impl OpenErr {
 /// The provider-HAL back end: its binder objects (the set-up of `hal_init`) and the request thread.
 #[derive(Default)]
 pub struct HalBackend {
+    /// Set only by the explicit camctl diagnostic, never the production mode inventory.
+    private_probe: Option<(crate::proto::Role, private_video::SplitMode)>,
+    private_target: Option<private_capture::Target>,
+    private_stop: Option<Result<(), &'static str>>,
+    // Armed only by an explicit LPV1 group start. Never inferred from Video geometry or role.
+    private_live: Option<private_video::SplitMode>,
+    private_progress: Option<private_capture::LiveProgress>,
+    highres_active: bool,
     ready: bool,
     inventory_only: bool,
+    strict_private_inventory: bool,
+    /// Standalone opt-in camctl audit must never take over platform services.
+    probe_only: bool,
+    probe_members: probe::Members,
+    /// New logical route is local to this provider connection; never merged into the legacy role list.
+    logical_groups: logical_topology::LogicalGroups,
+    fixed_video: bool,
+    // Only populated during explicit group starts; never an implicit lens fallback.
+    pending_group: Option<LogicalVideoGroup>,
     device_class: usize,
     session_class: usize,
     provider: usize,
@@ -1792,6 +2357,9 @@ pub struct HalBackend {
     devices: Vec<(String, usize)>,
     /// Cameras advertising `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_SESSION_CONFIGURABLE` (AIDL v2/v3).
     session_configurable: Vec<String>,
+    /// Standard configureStreams hints advertised by each actually opened
+    /// camera device, not inferred from a selected physical member.
+    record_config_caps: Vec<(String, bool, bool)>,
     /// Control capabilities of logical parent cameras (used if a physical stream falls back to its logical parent).
     parent_caps: Vec<(String, ControlCaps, u32)>,
     /// Retained FMQ reply parcels so the HAL's request/result metadata queue FDs stay alive until `SESSION_CLOSE`.
@@ -1806,6 +2374,7 @@ pub struct HalBackend {
     /// Bounded exponential backoff on consecutive non-`EOPNOTSUPP` start failures.
     backoff: StartBackoff,
     submitter: Option<JoinHandle<()>>,
+    video_publisher: Option<JoinHandle<()>>,
     /// Camera id currently holding an AIDL torch lock (so Drop always turns it OFF cleanly).
     torch_device_id: Option<String>,
     /// Sysfs fallback path if used (so Drop always restores it to 0 cleanly).
@@ -1813,9 +2382,106 @@ pub struct HalBackend {
 }
 
 impl HalBackend {
+    /// Unbound logical parent and the membership table used to verify delivered capture results.
+    fn logical_group_candidate(
+        &self,
+        requested: &CamInfo,
+        w: i32,
+        h: i32,
+        fps: i32,
+    ) -> Option<(CamInfo, Vec<(String, crate::proto::Role)>)> {
+        self.logical_groups.candidate(requested, w, h, fps)
+    }
+
+    fn highres_candidate(&self, listed: &CamInfo, size: (u32, u32)) -> Option<LogicalVideoGroup> {
+        if !property(c"ro.product.model").starts_with("SM-S948") || crate::msg::highres_photo_size_bit(size).is_none() {
+            return None;
+        }
+        // The only demonstrated provider namespace/membership on this model.
+        let (parent, members) = self.logical_groups.candidate_where(listed, |c| {
+            c.id == "0"
+                && c.modes.outputs.contains(&(FORMAT_YCBCR_420_888, 1440, 1080))
+                && c.pick_fps(30) == Some((30, 30))
+        })?;
+        if !highres_rear_members(&members) {
+            return None;
+        }
+        let device = self.devices.iter().find(|(id, _)| id == &parent.id)?.1 as *mut AIBinder;
+        let version = call(device, METHOD_INTERFACE_VERSION, "high-res Photo device version", |_| {})
+            .and_then(|r| AParcelRef(r.0 .0).read_i32())?;
+        if version < 3 {
+            return None;
+        }
+        let spec = StreamConfigSpec {
+            width: 1440,
+            height: 1080,
+            physical_camera_id: "",
+            dataspace: DATASPACE_JFIF,
+            session_params: &[],
+            stream_config_counter: 1,
+            still: Some((size.0 as i32, size.1 as i32)),
+        };
+        if call(device, DEVICE_STREAM_COMBINATION_WITH_SETTINGS, "high-res Photo exact query", |p| {
+            write_stream_configuration(p, &spec)
+        })
+        .and_then(|r| AParcelRef(r.0 .0).read_bool())
+            != Some(true)
+        {
+            return None;
+        }
+        Some(LogicalVideoGroup { parent, members, initial_zoom_milli: 1000, private_video: false })
+    }
+
+    pub(crate) fn highres_photo_inventory(&self, listed: &CamInfo, size: (u32, u32)) -> bool {
+        self.inventory_only && self.highres_candidate(listed, size).is_some()
+    }
+
     pub(crate) fn for_inventory(mut self) -> Self {
         self.inventory_only = true;
         self
+    }
+
+    /// PRIVATE publication must distinguish an unsupported tuple from a partial
+    /// provider inventory. Legacy enumeration may still return available cameras.
+    pub(crate) fn for_private_inventory(mut self) -> Self {
+        self.strict_private_inventory = true;
+        self.for_inventory()
+    }
+
+    pub(crate) fn for_probe(mut self) -> Self {
+        self.probe_only = true;
+        self
+    }
+
+    /// Results may follow their buffers. Do not wait for missing evidence indefinitely.
+    pub(crate) fn verify_probe(timestamps: &[u64], capture_deadline: std::time::Instant) -> Result<(), String> {
+        let deadline = capture_deadline.min(std::time::Instant::now() + Duration::from_millis(100));
+        let mut st = stream();
+        if !st.running || !st.submitting || st.probe.is_none() {
+            return Err("HAL probe session ended before physical confirmation".into());
+        }
+        // Camera buffers have already supplied the full sample. Do not submit additional
+        // captures to obtain metadata; only wait for already submitted results. Keep running
+        // set so callback metadata can still arrive, and stop() will perform its normal close.
+        st.submitting = false;
+        WAKE.notify_all();
+        loop {
+            match st.probe.as_ref().filter(|_| st.running).map(|audit| audit.verdict(timestamps)) {
+                None => return Err("HAL probe session closed during physical confirmation".into()),
+                Some(probe::Verdict::Verified) => return Ok(()),
+                Some(probe::Verdict::Rejected(reason)) => return Err(reason.into()),
+                Some(probe::Verdict::AwaitingPhysical(count)) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(format!(
+                            "active physical ID missing on {count}/{} sampled HAL frames",
+                            timestamps.len()
+                        ));
+                    }
+                    st = WAKE.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+                }
+            }
+        }
     }
 
     fn init(&mut self) -> Result<(), i32> {
@@ -1892,13 +2558,14 @@ impl HalBackend {
             vintf(callback); // a vendor process may call it only with this
                              // A captured session needs the sensor service before the provider opens a stream.
                              // A metadata-only command must leave service and callback ownership alone.
-            if !self.inventory_only {
+            if !self.inventory_only && !self.probe_only {
                 stand_in_sensor_manager(check, vintf);
             }
             let mut provider_callback: *mut AIBinder = null_mut();
             // In takeover mode cameraserver is stopped (so its old provider callback is dead); register a live
             // no-op ICameraProviderCallback so vendor HAL status/torch callbacks never hit DEAD_OBJECT.
             if !self.inventory_only
+                && !self.probe_only
                 && (!crate::core::cameraserver_running() || CAMERASERVER_STOPPED.load(Ordering::Relaxed))
             {
                 let pcb = AIBinder_new(provider_cb_class, null_mut());
@@ -1922,6 +2589,7 @@ impl HalBackend {
     /// Releases every binder reference held for the current `ICameraProvider` connection and marks the backend
     /// uninitialized. Safe to call on dead providers and during `Drop`.
     fn reset_provider(&mut self) {
+        self.logical_groups = Default::default();
         for (_, d) in self.devices.drain(..) {
             // SAFETY: our reference to a camera device binder, released once.
             unsafe { AIBinder_decStrong(d as *mut AIBinder) };
@@ -1954,24 +2622,63 @@ impl HalBackend {
         Ok(())
     }
 
-    fn teardown(&mut self) {
+    fn teardown(&mut self, quarantine: bool) -> Result<(), &'static str> {
+        let private = self.private_mode().is_some();
+        let live = self.private_live.is_some();
+        let (mut flush_ok, mut close_ok) = (false, false);
         let session = std::mem::replace(&mut stream().session, null_mut());
         let configured = std::mem::replace(&mut self.streams_configured, false);
         if !session.is_null() {
+            let begin = (verbose() != 0).then(std::time::Instant::now);
             if configured {
-                drop(call(session, SESSION_FLUSH, "flush", |_| {}));
+                flush_ok = call(session, SESSION_FLUSH, "flush", |_| {}).is_some();
             }
-            drop(call(session, SESSION_CLOSE, "close", |_| {})); // returns when the HAL holds nothing of ours
-                                                                 // SAFETY: our reference to the session, given back once.
+            let after_flush = begin.map(|_| std::time::Instant::now());
+            close_ok = call(session, SESSION_CLOSE, "close", |_| {}).is_some(); // returns when the HAL holds nothing of ours
+            if let (Some(start), Some(flushed)) = (begin, after_flush) {
+                let close_us = flushed.elapsed().as_micros();
+                let (parent, bound) = {
+                    let st = stream();
+                    (st.active_id.clone(), st.physical_id.clone())
+                };
+                cam_log!("hal: lens-close parent={parent:?} output_binding={bound:?} configured={configured} flush_us={} close_us={close_us}",
+                         flushed.duration_since(start).as_micros());
+            }
+            // SAFETY: our reference to the session, given back once.
             unsafe { AIBinder_decStrong(session) };
+        }
+        if (private || self.highres_active) && (quarantine || (!session.is_null() || configured) && !close_ok) {
+            // Neither an ambiguous CLOSE nor a panicking consumer can establish ownership ended.
+            // The opt-in live helper is persistent: poison its process rather than allow a later
+            // Photo/Video session to reuse quarantined buffers/queues. A standalone audit exits
+            // naturally; retain its resources until then. A successful CLOSE can be reused.
+            std::mem::forget(self.req_queue.take());
+            std::mem::forget(self.res_queue.take());
+            if live || self.highres_active {
+                cam_log!("hal: strict live unsafe teardown; quarantining and ending camera helper");
+                private_capture::terminate_live_helper();
+            }
+            return Err(if quarantine { "PRIVATE worker did not join cleanly" } else { "PRIVATE close failed" });
         }
         self.req_queue = None;
         self.res_queue = None;
         let mut st = stream();
         st.result_queue = None;
+        st.probe = None;
+        st.logical_frames = None;
+        st.last_reported_role = None;
         st.physical_id.clear();
+        discard_join(&mut st);
+        if st.video_stamp_drops != 0 {
+            cam_log!("hal: fixed video: {} returned buffers without a usable shutter", st.video_stamp_drops);
+        }
         while st.copying > 0 {
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        let private_failed = st.split.as_ref().is_some_and(|s| s.failed);
+        st.highres = None;
+        if let Some(split) = st.split.take() {
+            split.log_timings();
         }
         for b in st.buffers.drain(..) {
             // SAFETY: our buffer, released once.
@@ -1995,6 +2702,21 @@ impl HalBackend {
         st.pending_af_idle_reset = false;
         st.locked = ResultAe::default();
         st.ctrl_feedback_from = None;
+        drop(st);
+        if (live || self.highres_active) && configured && !flush_ok {
+            // CLOSE was verified, so buffers are reclaimed safely, but the persistent helper
+            // must not acknowledge a successful STOP when FLUSH failed.
+            cam_log!("hal: PRIVATE live FLUSH failed; ending helper instead of acknowledging stop");
+            private_capture::terminate_live_helper();
+        }
+        if private && (!configured || !flush_ok || !close_ok || private_failed) {
+            return Err(if private_failed {
+                "PRIVATE stream failed before close completed"
+            } else {
+                "PRIVATE flush/close not verified"
+            });
+        }
+        Ok(())
     }
 
     fn allocate_stream_buffers(
@@ -2004,6 +2726,7 @@ impl HalBackend {
         hal: HalStream,
         count: usize,
         out: &mut Vec<Buffer>,
+        strict: bool,
     ) -> Result<(u32, u64), &'static str> {
         let mut desc = HardwareBufferDesc {
             width: width as u32,
@@ -2022,7 +2745,8 @@ impl HalBackend {
             let mut rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
             // Some vendor HALs (e.g. QTI/Samsung) report a private overrideFormat or vendor usage bit that
             // AHardwareBuffer_allocate refuses; fall back cleanly to standard YCbCr_420_888 / CAMERA_OUTPUT.
-            if (rc != 0 || buffer.is_null())
+            if !strict
+                && (rc != 0 || buffer.is_null())
                 && i == 0
                 && desc.format != FORMAT_YCBCR_420_888 as u32
                 && desc.format != raw::RAW16 as u32
@@ -2037,7 +2761,7 @@ impl HalBackend {
                 // SAFETY: as above.
                 rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
             }
-            if (rc != 0 || buffer.is_null()) && i == 0 {
+            if !strict && (rc != 0 || buffer.is_null()) && i == 0 {
                 let fallback_usage = USAGE_CAMERA_OUTPUT | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
                 if desc.usage != fallback_usage {
                     cam_log!(
@@ -2066,7 +2790,19 @@ impl HalBackend {
                 return Err("AHardwareBuffer_allocate");
             }
             out.push(Buffer { buffer, state: BufferState { held: false, sent: false, stream: stream_id } });
-            if handle_of(buffer).is_none() {
+            let exact = !strict || {
+                // SAFETY: we own the newly allocated buffer.
+                let actual = unsafe {
+                    let mut actual = std::mem::MaybeUninit::uninit();
+                    AHardwareBuffer_describe(buffer, actual.as_mut_ptr());
+                    actual.assume_init()
+                };
+                actual.width == desc.width
+                    && actual.height == desc.height
+                    && actual.layers == 1
+                    && actual.format == FORMAT_YCBCR_420_888 as u32
+            };
+            if !exact || handle_of(buffer).is_none() {
                 cam_log!("hal: AHardwareBuffer_getNativeHandle returned null for stream {stream_id} buffer {i}");
                 flush_stderr();
                 for b in out.drain(start_len..) {
@@ -2083,7 +2819,7 @@ impl HalBackend {
         &mut self,
         session: *mut AIBinder,
         size: (i32, i32),
-        physical_id: &str,
+        binding: StreamBinding<'_>,
         still: Option<(i32, i32, i32)>,
         session_params: &[u8],
         plan: &[ConfigureAttempt],
@@ -2096,7 +2832,11 @@ impl HalBackend {
             if attempt.use_v2 && skip_v2 {
                 continue;
             }
-            let counter = if !attempt.use_v2 && !attempt.use_session_params && self.stream_config_counter == 0 {
+            let counter = if !self.highres_active
+                && !attempt.use_v2
+                && !attempt.use_session_params
+                && self.stream_config_counter == 0
+            {
                 0
             } else {
                 self.stream_config_counter = self.stream_config_counter.wrapping_add(1).max(1);
@@ -2106,7 +2846,7 @@ impl HalBackend {
             let spec = StreamConfigSpec {
                 width,
                 height,
-                physical_camera_id: physical_id,
+                physical_camera_id: binding.id,
                 dataspace: attempt.dataspace,
                 session_params: params_slice,
                 stream_config_counter: counter,
@@ -2118,16 +2858,41 @@ impl HalBackend {
                 (SESSION_CONFIGURE_STREAMS, step)
             };
             let format = still.map_or(FORMAT_YCBCR_420_888, |(_, _, fmt)| fmt);
-            match call_with_status(session, method, name, |p| write_configuration_with_still_format(p, &spec, format)) {
+            let write = |p: &mut AParcelRef| write_configuration_with_use_case(p, &spec, format, attempt.use_case);
+            match call_with_status(session, method, name, write) {
                 Ok(reply) => {
+                    if self.highres_active && self.still_wanted == Some((5712, 4284)) {
+                        // The transaction succeeded even if the reply below
+                        // cannot prove exact geometry. Require FLUSH + CLOSE
+                        // before reporting that this 24MP start failed cleanly.
+                        self.streams_configured = true;
+                    }
+                    // The logical group requests one unbound output.
+                    // A HAL that echoes a bound member is not delivering the route we asked for.
+                    let expected_member =
+                        if self.pending_group.is_some() { Some("") } else { binding.expected_member() };
+                    let logical_photo = self.pending_group.is_some() && !self.fixed_video;
                     let parsed = if attempt.use_v2 {
-                        read_configure_streams_ret_streams(&mut AParcelRef(reply.0 .0))
+                        read_configure_streams_ret_for_checked(
+                            &mut AParcelRef(reply.0 .0),
+                            expected_member,
+                            logical_photo,
+                            self.highres_active,
+                        )
                     } else {
-                        read_hal_streams(&mut AParcelRef(reply.0 .0))
+                        read_hal_streams_for_checked(
+                            &mut AParcelRef(reply.0 .0),
+                            expected_member,
+                            logical_photo,
+                            self.highres_active,
+                        )
                     };
                     drop(reply);
                     let Some(streams) = parsed else {
-                        cam_log!("hal: {name}: the answer could not be read");
+                        cam_log!(
+                            "hal: {name}: invalid stream configuration reply (expected physical member {:?})",
+                            expected_member
+                        );
                         flush_stderr();
                         return Err((None, step));
                     };
@@ -2169,6 +2934,8 @@ impl HalBackend {
             (st.width as i32, st.height as i32)
         };
         let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
+        let model = property(c"ro.product.model");
+        let binding = StreamBinding::new(&model, physical_id, camera.role);
         cam_log!(
             "hal: opening cam {} (parent='{}', phys='{}') {width}x{height}@{}-{}",
             camera.id,
@@ -2179,15 +2946,29 @@ impl HalBackend {
         );
         flush_stderr();
 
+        let begin = (verbose() != 0).then(std::time::Instant::now);
         let callback = self.callback as *mut AIBinder;
+        let photo24 = self.highres_active && self.still_wanted == Some((5712, 4284));
         let reply = call_with_status(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).map_err(|f| {
+            if photo24 && matches!(f, CallFailure::Transaction(_)) {
+                // No trustworthy open result/session to close. A terminal
+                // helper disconnect is not a clean 24MP refusal for fallback.
+                cam_log!("hal: ambiguous 24MP DEVICE_OPEN; ending camera helper");
+                private_capture::terminate_live_helper();
+            }
             if f.is_dead_object() {
                 OpenErr::dead("")
             } else {
                 OpenErr::step("")
             }
         })?;
-        let session = AParcelRef(reply.0 .0).read_binder().ok_or_else(|| OpenErr::step("open"))?;
+        let opened = begin.map(|_| std::time::Instant::now());
+        let session = AParcelRef(reply.0 .0).read_binder();
+        if photo24 && !session.is_some_and(|s| !s.is_null()) {
+            cam_log!("hal: 24MP DEVICE_OPEN omitted its session; ending camera helper");
+            private_capture::terminate_live_helper();
+        }
+        let session = session.ok_or_else(|| OpenErr::step("open"))?;
         stream().session = session;
         drop(reply);
         // SAFETY: a live binder and our class.
@@ -2211,16 +2992,62 @@ impl HalBackend {
 
         let step = "constructDefaultRequestSettings";
         let reply = call_with_status(session, SESSION_DEFAULT_SETTINGS, step, |p| {
-            p.write_i32(crate::backend_ndk::TEMPLATE_PREVIEW)
+            p.write_i32(crate::backend_ndk::stream_template(self.fixed_video))
         })
         .map_err(|f| if f.is_dead_object() { OpenErr::dead(step) } else { OpenErr::step(step) })?;
         let mut settings =
             get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or_else(|| OpenErr::step(step))?;
         drop(reply);
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
-            cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
+            if self.fixed_video {
+                // Some templates omit the entry even though it is a supported request key.
+                // Do not continue at the template's default cadence on a strict stream.
+                settings = patch_camera_metadata(&settings, &[MetaOverride::i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &fps)])
+                    .ok_or_else(|| OpenErr::step("fixed AE target FPS range"))?;
+            } else {
+                cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
+            }
         }
-        let session_params = settings.clone();
+        let initial_zoom = self
+            .pending_group
+            .as_ref()
+            .map(|g| g.initial_zoom().ok_or_else(|| OpenErr::step("logical initial zoom out of range")))
+            .transpose()?
+            .or_else(|| self.private_target.as_ref().and_then(|t| t.zoom));
+        if let Some(z) = initial_zoom {
+            settings = probe::logical_zoom_settings(&settings, z, camera.active_array)
+                .ok_or_else(|| OpenErr::step("logical zoom and full active crop"))?;
+        }
+        // Only S26 Ultra exact UHD60 recording uses a dedicated configuration
+        // policy. Probe and normal NativeStart share this same open path.
+        let target_uhd60 = model.starts_with("SM-S948")
+            && self.fixed_video
+            && self.still_wanted.is_none()
+            && (width, height) == (3840, 2160)
+            && fps == [60, 60];
+        let opened_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
+        let (has_fixed_fps_session_key, has_video_use_case) = if target_uhd60 {
+            self.record_config_caps
+                .iter()
+                .find(|(id, ..)| id == opened_id)
+                .map(|(_, fps_key, use_case)| (*fps_key, *use_case))
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
+        let session_params = if self.highres_active {
+            Vec::new()
+        } else if target_uhd60 {
+            // Never send the full vendor RECORD template as session parameters
+            // on this path, only the verified standard key if advertised.
+            if has_fixed_fps_session_key {
+                uhd60_session_params(&settings).ok_or_else(|| OpenErr::step("fixed session FPS"))?
+            } else {
+                Vec::new()
+            }
+        } else {
+            settings.clone()
+        };
         {
             let mut st = stream();
             st.physical_id = physical_id.to_owned();
@@ -2232,14 +3059,23 @@ impl HalBackend {
                     .still_quality_keys
                     .retain(|key| parent.is_some_and(|(_, p, _)| p.still_quality_keys.contains(key)));
             }
+            if let Some(z) = initial_zoom {
+                st.controls.zoom_ratio = Some(z);
+            }
             st.base_settings = settings.clone();
             let armed = st.controls.af_trigger != 0;
             st.pending_af_idle_reset = armed;
             st.settings =
                 build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, false)
                     .unwrap_or(settings);
+            if initial_zoom.is_some_and(|z| !probe::logical_zoom_exact(&st.settings, z, camera.active_array)) {
+                return Err(OpenErr::step("logical zoom changed in request construction"));
+            }
         }
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
+        if self.private_mode().is_some() {
+            return self.configure_private(session, device, camera, session_version);
+        }
         let session_configurable = self.session_configurable.iter().any(|id| id == open_id || id == &camera.id);
         cam_log!(
             "hal: opened cam {} (session v{session_version}, session_cfg={}, template={}B)",
@@ -2250,22 +3086,47 @@ impl HalBackend {
         flush_stderr();
 
         let step = "configureStreams";
-        let plan = configure_stream_plan(session_version, session_configurable, !session_params.is_empty());
+        let config_begin = begin.map(|_| std::time::Instant::now());
+        let plan = if self.highres_active {
+            vec![ConfigureAttempt {
+                use_v2: false,
+                dataspace: DATASPACE_JFIF,
+                use_session_params: false,
+                use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
+            }]
+        } else if target_uhd60 {
+            cam_log!("hal: UHD60 config policy cam={} open_device={} fixed_fps_session_key={} video_record_use_case={} (normal CPU YUV; cadence still requires measurement)",
+                camera.id, opened_id, has_fixed_fps_session_key, has_video_use_case);
+            configure_uhd60_stream_plan(
+                session_version,
+                session_configurable,
+                has_fixed_fps_session_key,
+                has_video_use_case,
+            )
+        } else {
+            configure_stream_plan(session_version, session_configurable, !session_params.is_empty())
+        };
+        let logical_photo = self.pending_group.is_some() && !self.fixed_video;
         let still_req = self.still_wanted;
-        let try_with_still_ladder = |this: &mut Self, phys: &str| {
+        let try_with_still_ladder = |this: &mut Self, route: StreamBinding| {
             if let Some((sw, sh)) = still_req {
                 let mut candidates = vec![(sw, sh)];
-                candidates.extend(camera.fallback_still_sizes(sw, sh, width, height));
+                if !logical_photo {
+                    candidates.extend(camera.fallback_still_sizes(sw, sh, width, height));
+                }
                 for &(cw, ch) in &candidates {
                     match this.try_configure_streams(
                         session,
                         (width, height),
-                        phys,
+                        route,
                         Some((cw, ch, FORMAT_YCBCR_420_888)),
                         &session_params,
                         &plan,
                     ) {
                         Ok((preview, still_hal, used_attempt)) => {
+                            if this.highres_active && still_hal.is_none() {
+                                return Err((None, step));
+                            }
                             if still_hal.is_none() {
                                 cam_log!(
                                     "hal: camera {}: configureStreams omitted still stream {cw}x{ch}: preview alone",
@@ -2279,6 +3140,7 @@ impl HalBackend {
                             }
                             return Ok((preview, still_hal.map(|h| (h, cw, ch)), used_attempt));
                         }
+                        Err(e) if logical_photo => return Err(e),
                         Err((Some(f), _)) if !preview_configuration_refused(f) => {
                             return Err((Some(f), step));
                         }
@@ -2297,7 +3159,7 @@ impl HalBackend {
                 );
                 flush_stderr();
             }
-            this.try_configure_streams(session, (width, height), phys, None, &session_params, &plan)
+            this.try_configure_streams(session, (width, height), route, None, &session_params, &plan)
                 .map(|(preview, _, used_attempt)| (preview, None, used_attempt))
         };
 
@@ -2316,7 +3178,7 @@ impl HalBackend {
                 let attempt = self.try_configure_streams(
                     session,
                     (width, height),
-                    physical_id,
+                    binding,
                     Some((sw, sh, raw::RAW16)),
                     &session_params,
                     &plan,
@@ -2325,7 +3187,7 @@ impl HalBackend {
                     Ok((preview, Some(photo), used)) if photo.format == raw::RAW16 => {
                         let count = (photo.max_buffers.max(1) as usize).min(STILL_BUFFERS);
                         let allocated =
-                            Self::allocate_stream_buffers(STILL_STREAM, sw, sh, photo, count, &mut raw_buffers);
+                            Self::allocate_stream_buffers(STILL_STREAM, sw, sh, photo, count, &mut raw_buffers, false);
                         if allocated.is_ok()
                             && raw_buffers
                                 .iter()
@@ -2355,12 +3217,11 @@ impl HalBackend {
                 cam_log!("hal: camera {} lacks calibrated RAW16 at {sw}x{sh}, using YUV still", camera.id);
             }
         }
-        let mut configured = raw_config.map_or_else(|| try_with_still_ladder(self, physical_id), Ok);
-        // If Samsung's AIDL HAL refuses a standalone physical-camera stream (e.g. tele3 id=52 or tele5 id=58 behind
-        // logical parent cam 0), fall back cleanly to the already-open logical parent stream with the lens's optical
-        // baseline zoom ratio so 3x / 5x / 0.6x still stream smoothly.
+        let mut configured = raw_config.map_or_else(|| try_with_still_ladder(self, binding), Ok);
+        // Only a permitted compatibility preview may drop the physical member binding.
+        // In particular, never acknowledge an S26U optical selection with a crop of another lens.
         if let Err((Some(f), _)) = configured {
-            if !physical_id.is_empty() && preview_configuration_refused(f) {
+            if !logical_photo && binding.allow_logical_retry(self.fixed_video, f) {
                 let role_zoom = match camera.role {
                     crate::proto::Role::Ultrawide => 0.6f32,
                     crate::proto::Role::Tele3 | crate::proto::Role::Tele5 => {
@@ -2374,7 +3235,7 @@ impl HalBackend {
                     camera.id
                 );
                 flush_stderr();
-                configured = try_with_still_ladder(self, "");
+                configured = try_with_still_ladder(self, StreamBinding { id: "", ..binding });
                 if configured.is_ok() {
                     let mut st = stream();
                     st.physical_id.clear();
@@ -2399,21 +3260,39 @@ impl HalBackend {
         }
         let (hal, still_cfg, used_attempt) = match configured {
             Ok(v) => v,
-            Err((last_failure, _)) => {
+            Err((last_failure, failed_step)) => {
                 flush_stderr();
                 return Err(match last_failure {
                     Some(f) if f.is_dead_object() => OpenErr::dead(step),
                     Some(f) if preview_configuration_refused(f) => OpenErr::step("unsupported stream configuration"),
-                    _ => OpenErr::step(step),
+                    _ => OpenErr::step(failed_step),
                 });
             }
         };
+        let config_end = begin.map(|_| std::time::Instant::now());
         self.streams_configured = true;
+        if self.probe_only && !physical_id.is_empty() && !hal.member_confirmed {
+            cam_log!("hal: probe refused: configureStreams did not confirm physical output binding");
+            return Err(OpenErr::step("unverified physical output binding"));
+        }
+        // A successful configure reply is not evidence that an opaque
+        // vendor override can be CPU-mapped as YUV. Do not let the legacy
+        // allocation fallback reinterpret a private-format UHD60 stream.
+        if (target_uhd60 || self.pending_group.is_some()) && !matches!(hal.format, 0 | FORMAT_YCBCR_420_888) {
+            cam_log!("hal: fixed CPU YUV configuration refused opaque override format {:#x}", hal.format);
+            return Err(OpenErr::step("unsupported stream configuration"));
+        }
         let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
+        if self.highres_active
+            && (!hal_buffers
+                || !still_cfg.is_some_and(|(shal, _, _)| resolve_hal_buffers(shal.hal_buffers, camera.hal_buffers)))
+        {
+            return Err(OpenErr::step("unsupported high-res managed stream configuration"));
+        }
         let max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
         let count = max_inflight + 1;
         cam_log!(
-            "hal: configured cam {} {width}x{height} fmt={:#x} usage={:#x}/{:#x} max_buf={} hal_buf={} still={} (v2={}, ds={:#x}, params={}B)",
+            "hal: configured cam {} {width}x{height} fmt={:#x} usage={:#x}/{:#x} max_buf={} hal_buf={} still={} (v2={}, ds={:#x}, params={}B use_case={})",
             camera.id,
             hal.format,
             hal.producer as u64,
@@ -2423,28 +3302,45 @@ impl HalBackend {
             still_cfg.map_or_else(|| "none".to_owned(), |(_, sw, sh)| format!("{sw}x{sh}")),
             i32::from(used_attempt.use_v2),
             used_attempt.dataspace as u32,
-            if used_attempt.use_session_params { session_params.len() } else { 0 }
+            if used_attempt.use_session_params { session_params.len() } else { 0 },
+            used_attempt.use_case
         );
         flush_stderr();
         // Allocate AHardwareBuffers outside the STREAM mutex so gralloc binder calls never block HAL callbacks.
         let mut allocated: Vec<Buffer> = Vec::with_capacity(count + STILL_BUFFERS);
-        let (prev_fmt, prev_usage) = Self::allocate_stream_buffers(0, width, height, hal, count, &mut allocated)
-            .inspect_err(|_| {
-                for b in raw_buffers.drain(..) {
-                    // SAFETY: no capture request has referenced these buffers yet.
-                    unsafe { AHardwareBuffer_release(b.buffer) };
-                }
-            })
-            .map_err(OpenErr::step)?;
+        let (prev_fmt, prev_usage) =
+            Self::allocate_stream_buffers(0, width, height, hal, count, &mut allocated, self.highres_active)
+                .inspect_err(|_| {
+                    for b in raw_buffers.drain(..) {
+                        // SAFETY: no capture request has referenced these buffers yet.
+                        unsafe { AHardwareBuffer_release(b.buffer) };
+                    }
+                })
+                .map_err(OpenErr::step)?;
         let (negotiated_still, still_hal_buffers) = if let Some((shal, sw, sh)) = still_cfg {
-            let s_count = (shal.max_buffers.max(1) as usize).min(STILL_BUFFERS);
+            let s_count = (shal.max_buffers.max(1) as usize).min(if self.highres_active { 1 } else { STILL_BUFFERS });
             if raw_sensor.is_some() {
                 allocated.append(&mut raw_buffers);
                 (Some((sw as usize, sh as usize)), resolve_hal_buffers(shal.hal_buffers, camera.hal_buffers))
             } else {
-                match Self::allocate_stream_buffers(STILL_STREAM, sw, sh, shal, s_count, &mut allocated) {
+                match Self::allocate_stream_buffers(
+                    STILL_STREAM,
+                    sw,
+                    sh,
+                    shal,
+                    s_count,
+                    &mut allocated,
+                    self.highres_active,
+                ) {
                     Ok(_) => {
                         (Some((sw as usize, sh as usize)), resolve_hal_buffers(shal.hal_buffers, camera.hal_buffers))
+                    }
+                    Err(step) if logical_photo => {
+                        for b in allocated.drain(..) {
+                            // SAFETY: no capture request has been submitted with these buffers.
+                            unsafe { AHardwareBuffer_release(b.buffer) };
+                        }
+                        return Err(OpenErr::step(step));
                     }
                     Err(_) => {
                         cam_log!("hal: still buffer allocation ({sw}x{sh}) failed; continuing preview-only");
@@ -2511,17 +3407,71 @@ impl HalBackend {
         st.still_hal_buffers = still_hal_buffers;
         st.still = negotiated_still;
         st.max_inflight = max_inflight;
+        if let (Some(highres), Some((shal, _, _))) = (st.highres.as_mut(), still_cfg) {
+            highres.managed_max = [hal.max_buffers, shal.max_buffers];
+            highres.loaned = vec![false; allocated.len()];
+        }
         st.buffers = allocated;
+        drop(st);
+        if let (Some(start), Some(opened), Some(config_begin), Some(config_end)) =
+            (begin, opened, config_begin, config_end)
+        {
+            // Includes optional still/RAW negotiation and retries; the tail includes gralloc.
+            // These phases stop BEFORE the first preview frame, and never enter its timestamps.
+            cam_log!(
+                "hal: lens-open requested={:?} parent={open_id:?} device_open_us={} setup_us={} negotiate_us={} buffers_setup_us={}",
+                camera.id, opened.duration_since(start).as_micros(), config_begin.duration_since(opened).as_micros(),
+                config_end.duration_since(config_begin).as_micros(), config_end.elapsed().as_micros()
+            );
+        }
         Ok(())
     }
 }
 
 impl Backend for HalBackend {
+    fn logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        if self.probe_only || self.inventory_only || !property(c"ro.product.model").starts_with("SM-S948") {
+            return None;
+        }
+        let (parent, members) = self.logical_group_candidate(listed, w, h, fps)?;
+        Some(LogicalVideoGroup { parent, members, initial_zoom_milli: 1000, private_video: false })
+    }
+
+    fn logical_photo_group(&self, listed: &CamInfo) -> Option<LogicalVideoGroup> {
+        if self.probe_only || self.inventory_only || !property(c"ro.product.model").starts_with("SM-S948") {
+            return None;
+        }
+        let (parent, members) =
+            self.logical_groups.candidate_where(listed, |c| c.logical_photo_geometry().is_some())?;
+        Some(LogicalVideoGroup { parent, members, initial_zoom_milli: 1000, private_video: false })
+    }
+
+    fn highres_photo_capacity(&self) -> bool {
+        !self.probe_only && !self.inventory_only && property(c"ro.product.model").starts_with("SM-S948")
+    }
+
+    fn highres_photo_group(&self, listed: &CamInfo, size: (u32, u32)) -> Option<LogicalVideoGroup> {
+        self.highres_photo_capacity().then_some(())?;
+        self.highres_candidate(listed, size)
+    }
+
+    fn private_logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        self.private_live_candidate(listed, w, h, fps)
+    }
+
+    fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
+        self.pending_group = group;
+    }
+
+    fn set_fixed_video(&mut self, enabled: bool) {
+        self.fixed_video = enabled;
+    }
     fn name(&self) -> &'static str {
         "hal"
     }
 
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+        self.logical_groups = Default::default();
         self.init()?;
         let reply = retry_once_on_dead_object(
             self,
@@ -2549,7 +3499,9 @@ impl Backend for HalBackend {
             // SAFETY: our references to the devices of the last list.
             unsafe { AIBinder_decStrong(d as *mut AIBinder) };
         }
+        self.probe_members.clear();
         self.session_configurable.clear();
+        self.record_config_caps.clear();
         self.raw_profiles.clear();
         self.parent_caps.clear();
         let is_session_configurable = |meta: &[u8]| {
@@ -2557,11 +3509,25 @@ impl Backend for HalBackend {
                 e.ty == CAM_META_BYTE && e.count >= 1 && e.data[0] == BUFFER_MANAGEMENT_SESSION_CONFIGURABLE
             })
         };
+        // Reject lossy/colliding standalone identities for this new route; the old inventory's
+        // short camera IDs and order remain unchanged. Never look up a different provider for a match.
+        let discover_groups = property(c"ro.product.model").starts_with("SM-S948") && {
+            let mut seen = std::collections::HashSet::new();
+            names.names.iter().take(names.count).all(|buf| {
+                CStr::from_bytes_until_nul(buf)
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .map(camera_id)
+                    .is_some_and(|id| logical_topology::representable_id(id) && seen.insert(id))
+            })
+        };
+        let mut complete = true;
         let mut out = Vec::new();
         let mut logical_parents: Vec<(String, *mut AIBinder, Vec<String>)> = Vec::new();
         let limit = max.min(CAM_MAX_LIST);
         for name in names.names.iter().take(names.count) {
             if out.len() >= limit {
+                complete = false;
                 break;
             }
             let name = xh_core::text::nul_text(name);
@@ -2571,15 +3537,20 @@ impl Backend for HalBackend {
                     p.write_string(&name)
                 })
             else {
+                complete = false;
                 continue;
             };
             let device = AParcelRef(reply.0 .0).read_binder();
             drop(reply);
-            let Some(device) = device else { continue };
+            let Some(device) = device else {
+                complete = false;
+                continue;
+            };
             // SAFETY: a live binder and our class.
             if !unsafe { AIBinder_associateClass(device, self.device_class as *const AIBinderClass) } {
                 // SAFETY: our reference, given back.
                 unsafe { AIBinder_decStrong(device) };
+                complete = false;
                 continue;
             }
             let meta = call(device, DEVICE_GET_CHARACTERISTICS, "getCameraCharacteristics", |_| {})
@@ -2587,10 +3558,16 @@ impl Backend for HalBackend {
             let Some(meta) = meta else {
                 // SAFETY: as above.
                 unsafe { AIBinder_decStrong(device) };
+                complete = false;
                 continue;
             };
             let mut c = CamInfo::named(&id, "");
             c.read(&meta[..]);
+            self.record_config_caps.push((
+                c.id.clone(),
+                c.modes.session_keys.contains(&(CAM_TAG_AE_TARGET_FPS_RANGE as i32)),
+                c.modes.stream_use_cases.contains(&STREAM_USE_CASE_VIDEO_RECORD),
+            ));
             if let Some(calibration) = raw::Calibration::parse(&meta) {
                 self.raw_profiles.push((c.clone(), calibration));
             }
@@ -2598,6 +3575,9 @@ impl Backend for HalBackend {
                 self.session_configurable.push(c.id.clone());
             }
             if c.logical {
+                if discover_groups {
+                    self.logical_groups.add_parent(&c, &meta);
+                }
                 let phys = CamInfo::physical_ids(&meta[..]);
                 if !phys.is_empty() {
                     self.parent_caps.push((c.id.clone(), ControlCaps::from_cam_info(&c, 0, 0), c.to_wire().equiv35_mm));
@@ -2609,24 +3589,58 @@ impl Backend for HalBackend {
         }
         // Discover physical sub-cameras hidden behind logical multi-cameras (e.g. telephotos or wide/ultrawide
         // lenses exposed only via their logical parent's getPhysicalCameraCharacteristics).
+        if self.probe_only {
+            for (parent, _, ids) in &logical_parents {
+                self.probe_members.extend(ids.iter().map(|id| (parent.clone(), id.clone(), None)));
+            }
+        }
         for (parent, device, phys_ids) in logical_parents {
             if verbose() != 0 {
                 cam_log!("hal: logical camera {parent} has {} physical cameras", phys_ids.len());
             }
             for phys_id in phys_ids {
-                if out.len() >= limit {
-                    break;
+                let known = out.iter().find(|c| c.id == phys_id);
+                // A standalone member has its own characteristics; preserve the parent edge rather
+                // than skipping it along with the duplicate role. For hidden members shared between
+                // parents, query each parent's physical metadata rather than using the first match.
+                let mut need_edge = self.logical_groups.has_edge(&parent, &phys_id);
+                if need_edge {
+                    if let Some(member) = known.filter(|c| !c.logical && c.parent.is_empty()) {
+                        self.logical_groups.observe(&parent, member);
+                        need_edge = false;
+                    }
                 }
-                if out.iter().any(|c| c.id == phys_id) {
+                let insert_legacy = out.len() < limit && known.is_none();
+                let duplicate_logical = self.probe_only && out.len() < limit && known.is_some_and(|c| c.logical);
+                if !insert_legacy && !duplicate_logical && !need_edge {
                     continue;
                 }
                 let meta = call(device, DEVICE_GET_PHYSICAL_CHARACTERISTICS, "getPhysicalCameraCharacteristics", |p| {
                     p.write_string(&phys_id)
                 })
                 .and_then(|reply| get_metadata(&mut AParcelRef(reply.0 .0)));
-                let Some(meta) = meta else { continue };
+                let Some(meta) = meta else {
+                    if need_edge {
+                        complete = false;
+                    }
+                    continue;
+                };
                 let mut c = CamInfo::named(&phys_id, &parent);
                 c.read(&meta[..]);
+                if need_edge {
+                    self.logical_groups.observe(&parent, &c);
+                }
+                if duplicate_logical {
+                    if let Some((_, _, optics)) =
+                        self.probe_members.iter_mut().find(|(p, id, _)| p == &parent && id == &phys_id)
+                    {
+                        *optics = probe::Optics::of(&c);
+                    }
+                    continue;
+                }
+                if !insert_legacy {
+                    continue;
+                }
                 if let Some(calibration) = raw::Calibration::parse(&meta) {
                     self.raw_profiles.push((c.clone(), calibration));
                 }
@@ -2635,6 +3649,20 @@ impl Backend for HalBackend {
                 }
                 out.push(c);
             }
+        }
+        if self.probe_only {
+            for (parent, member, optics) in &mut self.probe_members {
+                if optics.is_some() {
+                    continue;
+                }
+                *optics = out
+                    .iter()
+                    .find(|c| c.id == *member && (c.parent.is_empty() || c.parent == *parent))
+                    .and_then(probe::Optics::of);
+            }
+        }
+        if self.strict_private_inventory && (!complete || out.is_empty()) {
+            return Err(libc::EAGAIN);
         }
         Ok(out)
     }
@@ -2648,6 +3676,61 @@ impl Backend for HalBackend {
         fps_hi: i32,
         sink: Arc<dyn FrameSink>,
     ) -> Result<(), i32> {
+        if self.private_probe.is_some() && !self.valid_private_start(camera, width, height, [fps_lo, fps_hi]) {
+            return Err(libc::ENOTSUP);
+        }
+        let logical_start = self.pending_group.is_some();
+        let highres = logical_start
+            && self
+                .still_wanted
+                .is_some_and(|(w, h)| crate::msg::highres_photo_size_bit((w as u32, h as u32)).is_some());
+        let private_requested = self.pending_group.as_ref().is_some_and(|g| g.private_video);
+        let live_mode = if private_requested {
+            if !self.private_live_enabled() || self.private_probe.is_some() || fps_lo != fps_hi {
+                return Err(libc::ENOTSUP);
+            }
+            Some(
+                private_video::SplitMode::new(width, height, fps_hi)
+                    .filter(|m| m.advertised(camera))
+                    .ok_or(libc::ENOTSUP)?,
+            )
+        } else {
+            None
+        };
+        if let Some(group) = &self.pending_group {
+            let valid_lane = if self.fixed_video {
+                self.still_wanted.is_none() && fps_lo == fps_hi && group.supports_exact_mode(width, height, fps_hi)
+            } else {
+                !private_requested
+                    && fps_hi == 30
+                    && fps_lo > 0
+                    && fps_lo <= fps_hi
+                    && self.still_wanted.is_some_and(|(sw, sh)| {
+                        if highres {
+                            (width, height, fps_lo, fps_hi) == (1440, 1080, 30, 30)
+                                && group.parent.id == "0"
+                                && crate::msg::highres_photo_zoom_allowed(
+                                    (sw as u32, sh as u32),
+                                    group.initial_zoom_milli,
+                                )
+                                && highres_rear_members(&group.members)
+                                && self.highres_photo_capacity()
+                        } else {
+                            group.parent.logical_photo_geometry()
+                                == Some(((width as u32, height as u32), (sw as u32, sh as u32)))
+                        }
+                    })
+            };
+            if !valid_lane
+                || self.raw_wanted
+                || camera.id != group.parent.id
+                || !camera.parent.is_empty()
+                || !camera.logical
+                || group.initial_zoom().is_none()
+            {
+                return Err(libc::ENOTSUP);
+            }
+        }
         if let Some(wait) = self.backoff.check(std::time::Instant::now()) {
             cam_log!(
                 "hal: camera {}: start throttled for {} ms after consecutive HAL failures",
@@ -2657,12 +3740,20 @@ impl Backend for HalBackend {
             flush_stderr();
             return Err(libc::EAGAIN);
         }
+        let _start_deadline = if live_mode.is_some() || highres {
+            Some(private_capture::LiveDeadline::arm("start", private_capture::LIVE_START_TIMEOUT)?)
+        } else {
+            None
+        };
         self.init()?;
+        self.private_live = live_mode;
+        self.highres_active = highres;
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
         enum StartOpenErr {
             NoDevice,
             Open(OpenErr),
         }
+        let private_split = self.private_mode().is_some();
         let result = retry_once_on_dead_object(
             self,
             |this| {
@@ -2676,27 +3767,63 @@ impl Backend for HalBackend {
                     let mut st = stream();
                     (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
                     st.active_id = open_id.to_owned();
+                    st.highres = highres.then(|| HighresPhoto {
+                        initial_zoom_milli: this.pending_group.as_ref().map_or(0, |g| g.initial_zoom_milli),
+                        ..HighresPhoto::default()
+                    });
+                    st.probe = if this.probe_only {
+                        let binding = !camera.parent.is_empty()
+                            && StreamBinding::new(&property(c"ro.product.model"), &camera.id, camera.role)
+                                .expected_member()
+                                .is_some();
+                        let route = if let Some(target) = &this.private_target {
+                            target.member.clone().map_or(probe::Route::Direct, probe::Route::Logical)
+                        } else {
+                            probe::route(camera, binding, &this.probe_members)
+                                .ok_or_else(|| StartOpenErr::Open(OpenErr::step("unverified physical probe route")))?
+                        };
+                        Some(Box::new(probe::Audit::new(route)))
+                    } else {
+                        None
+                    };
+                    st.physical_trace = ActivePhysicalTrace::new();
+                    st.logical_frames =
+                        this.pending_group.as_ref().map(|g| logical_frames::FrameRoles::new(g.members.clone()));
+                    st.last_reported_role = None;
                     st.lock_err_logged = false;
                     st.flushed = 0;
                     st.results_said = 0;
                     st.ae = ResultAe::default();
                     st.stills = StillPlan::new();
                     st.sink = Some(Arc::clone(&sink));
+                    st.fixed_video = this.fixed_video;
+                    discard_join(&mut st);
+                    st.video_stamp_drops = 0;
                     st.stamps = [(u32::MAX, u64::MAX); 64];
                 }
                 this.open(camera, device, [fps_lo, fps_hi]).map_err(StartOpenErr::Open)
             },
-            |e| matches!(e, StartOpenErr::Open(o) if o.dead),
+            |e| !logical_start && !private_split && matches!(e, StartOpenErr::Open(o) if o.dead),
             |this| {
                 stream().sink = None;
-                this.teardown();
+                let _ = this.teardown(false);
                 this.reconnect_provider()
             },
         );
         let failed = match result {
-            Err(StartOpenErr::NoDevice) => return Err(libc::ENODEV),
+            Err(StartOpenErr::NoDevice) => {
+                self.private_live = None;
+                self.highres_active = false;
+                return Err(libc::ENODEV);
+            }
             Err(StartOpenErr::Open(OpenErr { step: "", .. })) => {
                 stream().sink = None;
+                stream().logical_frames = None;
+                self.private_live = None;
+                self.highres_active = false;
+                if logical_start {
+                    return Err(libc::EBUSY);
+                }
                 let (n, wait) = self.backoff.fail(std::time::Instant::now());
                 cam_log!("hal: camera {}: open refused ({n} in a row, backoff {} ms)", camera.id, wait.as_millis());
                 flush_stderr();
@@ -2708,16 +3835,44 @@ impl Backend for HalBackend {
                     let mut st = stream();
                     (st.running, st.submitting) = (true, true);
                 }
-                match std::thread::Builder::new().name("camera-hal".into()).spawn(submit) {
+                let publishers = if self.fixed_video || logical_start {
+                    std::thread::Builder::new()
+                        .name("camera-hal-video".into())
+                        .spawn(if private_split { private_capture::publish } else { deliver_joined })
+                        .map(Some)
+                } else {
+                    Ok(None)
+                };
+                let started = publishers.and_then(|publisher| {
+                    self.video_publisher = publisher;
+                    std::thread::Builder::new().name("camera-hal".into()).spawn(if private_split {
+                        private_capture::submit_split
+                    } else {
+                        submit
+                    })
+                });
+                match started {
                     Ok(t) => {
                         self.backoff.reset();
                         self.submitter = Some(t);
+                        if self.private_live.is_some() {
+                            if let Err(err) = self.await_live_start() {
+                                self.stop();
+                                return Err(err);
+                            }
+                        }
                         return Ok(());
                     }
                     Err(_) => {
-                        let mut st = stream();
-                        (st.running, st.submitting) = (false, false);
-                        "the request thread"
+                        {
+                            let mut st = stream();
+                            (st.running, st.submitting) = (false, false);
+                            WAKE.notify_all();
+                        }
+                        if let Some(t) = self.video_publisher.take() {
+                            let _ = t.join();
+                        }
+                        "the camera worker thread"
                     }
                 }
             }
@@ -2725,9 +3880,15 @@ impl Backend for HalBackend {
         cam_log!("hal: camera {}: {failed} failed", camera.id);
         flush_stderr();
         stream().sink = None;
-        self.teardown();
-        let err = if failed == "unsupported stream configuration" { libc::EOPNOTSUPP } else { libc::EIO };
-        if err != libc::EOPNOTSUPP {
+        let _ = self.teardown(false);
+        self.private_live = None;
+        self.highres_active = false;
+        let err = if matches!(failed, "unsupported stream configuration" | "fixed AE target FPS range") {
+            libc::EOPNOTSUPP
+        } else {
+            libc::EIO
+        };
+        if err != libc::EOPNOTSUPP && !logical_start {
             let (n, wait) = self.backoff.fail(std::time::Instant::now());
             cam_log!(
                 "hal: camera {}: start failed ({n} in a row; next retry allowed after {} ms)",
@@ -2740,21 +3901,60 @@ impl Backend for HalBackend {
     }
 
     fn stop(&mut self) {
-        let was = {
+        let _stop_deadline = if self.private_live.is_some() || self.highres_active {
+            Some(
+                private_capture::LiveDeadline::arm("stop", private_capture::LIVE_STOP_TIMEOUT)
+                    .unwrap_or_else(|_| private_capture::terminate_live_helper()),
+            )
+        } else {
+            None
+        };
+        // Cancel the continuous watchdog only once the bounded shutdown watchdog is installed.
+        drop(self.private_progress.take());
+        let (was, preflush_session) = {
             let mut st = stream();
             let was = st.running;
-            (st.running, st.submitting) = (false, false); // from here no frame is handed on
+            (st.running, st.submitting) = (false, false);
+            // AIDL ICameraDeviceSession explicitly permits concurrent FLUSH
+            // with an active processCaptureRequest, which should return
+            // quickly. Only a genuinely widened and committed submit needs
+            // this early backpressure break. Keep the session's strong ref
+            // until the ordinary teardown after both workers join.
+            let preflush = was
+                && self.streams_configured
+                && !st.session.is_null()
+                && st.split.as_mut().is_some_and(private_capture::Split::request_stop_preflush);
+            let session = preflush.then_some(st.session);
+            // No queued payload survives the stop. The publisher is joined before flush/close releases buffers.
+            discard_join(&mut st);
             WAKE.notify_all();
-            was
+            (was, session)
         };
         if !was {
             return;
         }
-        if let Some(t) = self.submitter.take() {
-            let _ = t.join();
+        let private = self.private_mode().is_some();
+        let publisher_joined = self.video_publisher.take().is_some_and(|t| t.join().is_ok());
+        if let Some(session) = preflush_session {
+            // No STREAM lock across Binder IPC. This precedes submitter join
+            // to break vendor queue backpressure. Teardown still FLUSHes
+            // after join, including the call-start race and this call's error;
+            // the existing stop watchdog and CLOSE ownership gate are intact.
+            let ok = call(session, SESSION_FLUSH, "PRIVATE extended preflush", |_| {}).is_some();
+            cam_log!("hal: PRIVATE extended preflush before submitter join success={ok}");
         }
+        let submitter_joined = self.submitter.take().is_some_and(|t| t.join().is_ok());
         stream().sink = None;
-        self.teardown();
+        let teardown = self.teardown((private || self.highres_active) && (!publisher_joined || !submitter_joined));
+        self.highres_active = false;
+        if self.private_probe.is_some() {
+            self.private_stop = Some(teardown);
+        } else if private {
+            if let Err(reason) = teardown {
+                cam_log!("hal: PRIVATE live stopped after failure: {reason}");
+            }
+            self.private_live = None;
+        }
         let flushed = std::mem::take(&mut stream().flushed);
         if flushed != 0 {
             cam_log!("hal: {flushed} flush notifications for in-flight requests at stop (normal)");
@@ -2778,6 +3978,20 @@ impl Backend for HalBackend {
         let mut st = stream();
         if !st.running || st.still.is_none() {
             return Err(libc::ENOSYS);
+        }
+        if let Some(h) = st.highres.as_ref() {
+            if h.failed && st.still == Some((5712, 4284)) {
+                return Err(libc::EIO);
+            }
+            if tag == 0
+                || h.failed
+                || !h.preview_started
+                || !st.stills.asks.is_empty()
+                || st.stills.inflight() != 0
+                || h.shutter.frame.is_some() && !h.shutter.delivered
+            {
+                return Err(libc::EBUSY);
+            }
         }
         st.stills.ask(bias_milli, tag);
         WAKE.notify_all();
@@ -2907,8 +4121,36 @@ impl Backend for HalBackend {
 
     fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
         let mut st = stream();
+        if st.highres.is_some() {
+            if let CameraControl::ZoomRatio(z) = control {
+                if !z.is_finite()
+                    || !(0.6..=5.0).contains(&z)
+                    || !st.still.is_some_and(|(w, h)| {
+                        crate::msg::highres_photo_zoom_allowed((w as u32, h as u32), (z * 1000.0).round() as u32)
+                    })
+                    || st.still == Some((8160, 6120)) && z != 1.0
+                {
+                    return Err(libc::ERANGE);
+                }
+            }
+        }
+        let logical = st.logical_frames.is_some();
+        let requested_logical_zoom = if logical {
+            let z = match control {
+                CameraControl::ZoomRatio(z) => z,
+                // Core issues generic control resets during mode transitions. Preserve the live
+                // shared lens framing in this same request, not a second asynchronous Zoom control.
+                _ => st.controls.zoom_ratio.ok_or(libc::EINVAL)?,
+            };
+            if !z.is_finite() || !st.caps.zoom_range.is_some_and(|(lo, hi)| z >= lo && z <= hi) {
+                return Err(libc::ERANGE);
+            }
+            Some(z)
+        } else {
+            None
+        };
         let mut updated = st.controls;
-        st.caps.apply_control(&mut updated, control);
+        st.caps.apply_control_for_lane(&mut updated, control, logical);
         if updated == st.controls && !matches!(control, CameraControl::AfTrigger(_) | CameraControl::Reset) {
             return Ok(());
         }
@@ -2920,6 +4162,10 @@ impl Backend for HalBackend {
             if let Some(patched) =
                 build_control_settings_with_caps(&st.base_settings, &effective, st.torch_level, &st.caps, force_idle)
             {
+                if requested_logical_zoom.is_some_and(|z| !probe::logical_zoom_exact(&patched, z, st.caps.active_array))
+                {
+                    return Err(libc::EINVAL);
+                }
                 st.controls = updated;
                 st.locked = locked;
                 st.pending_af_idle_reset = updated.af_trigger != 0;

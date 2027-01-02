@@ -15,14 +15,37 @@ static void dispatch_apply_f(size_t count, dispatch_queue_t queue, void *context
   while (count) fn(context, --count);
 }
 enum { kCVPixelFormatType_420YpCbCr8BiPlanarFullRange = 1, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange = 2 };
+// Model just the CFNumber/CFArray types CoreVideo accepts for its pixel format attribute.
+typedef long CFIndex;
+typedef struct PoolValue {
+  unsigned type;
+  int64_t number;
+  CFIndex count;
+  const struct PoolValue *items[2];
+} PoolValue;
+typedef const PoolValue *CFTypeRef, *CFNumberRef, *CFArrayRef;
+typedef struct { CFTypeRef value; } PoolAttrs;
+typedef const PoolAttrs *CFDictionaryRef, *CVPixelBufferPoolRef;
+#define CFGetTypeID(v) ((v)->type)
+#define CFNumberGetTypeID() 1u
+#define CFArrayGetTypeID() 2u
+#define CFNumberGetValue(v,t,out) (*(out) = (v)->number, 1)
+#define CFArrayGetCount(v) ((v)->count)
+#define CFArrayGetValueAtIndex(v,i) ((v)->items[i])
+#define CVPixelBufferPoolGetPixelBufferAttributes(p) (p)
+#define CFDictionaryGetValue(d,k) ((d)->value)
 typedef struct {
-  unsigned width, height, stride, format;
+  unsigned width, height, stride, format, planes, chromaWidthExtra, chromaHeightExtra;
   uint8_t y[48*80], uv[48*40];
+  uint8_t *bigY, *bigUV;
+  int lockError, unlockError, locked;
 } Pixel, *CVPixelBufferRef;
-#define CVPixelBufferGetPlaneCount(p) 2
-#define CVPixelBufferGetWidthOfPlane(p,i) ((p)->width >> (i))
-#define CVPixelBufferGetHeightOfPlane(p,i) ((p)->height >> (i))
-#define CVPixelBufferGetBaseAddressOfPlane(p,i) ((i) ? (p)->uv : (p)->y)
+#define CVPixelBufferGetPlaneCount(p) ((p)->planes)
+#define CVPixelBufferGetWidthOfPlane(p,i) (((p)->width >> (i)) + ((i) ? (p)->chromaWidthExtra : 0))
+#define CVPixelBufferGetHeightOfPlane(p,i) (((p)->height >> (i)) + ((i) ? (p)->chromaHeightExtra : 0))
+#define CVPixelBufferGetBaseAddressOfPlane(p,i) ((i) ? ((p)->bigUV ?: (p)->uv) : ((p)->bigY ?: (p)->y))
+#define CVPixelBufferLockBaseAddress(p,i) ((p)->lockError ? (p)->lockError : ((p)->locked=1,0))
+#define CVPixelBufferUnlockBaseAddress(p,i) ((p)->locked=0,(p)->unlockError)
 #define CVPixelBufferGetBytesPerRowOfPlane(p,i) ((p)->stride)
 #define CVPixelBufferGetPixelFormatType(p) ((p)->format)
 #include "raw.inc"
@@ -114,11 +137,75 @@ static void dng_test(void) {
   assert(oneios_dng_header(bytes,m,4000,3000));
 }
 
+static void test_highres(unsigned w,unsigned h) {
+  unsigned dw=w==8160?8064:w,dh=h==6120?6048:h;
+  size_t pixels=(size_t)w*h, stride=dw+16, x=(w-dw)/2, y0=(h-dh)/2;
+  uint8_t *src=malloc(pixels*3/2), *dst=malloc(stride*dh*3/2);
+  assert(src && dst);
+  // Spatially varying source checks exact crop offsets, chroma-pair phase and full rows.
+  for (size_t row=0;row<h;++row) for (size_t col=0;col<w;++col)
+    src[row*w+col]=(uint8_t)((row*13+col*7)%251);
+  for (size_t row=0;row<h/2;++row) for (size_t col=0;col<w;++col)
+    src[pixels+row*w+col]=(uint8_t)((row*17+col*11+(col&1)*53)%251);
+  memset(dst,0xcc,stride*dh*3/2);
+  Pixel p={.width=dw,.height=dh,.stride=(unsigned)stride,.format=1,.planes=2,
+           .bigY=dst,.bigUV=dst+stride*dh};
+  assert(!oneios_processed_nv12_output(&p)); // legacy/RAW cap remains unchanged
+  assert(!oneios_highres_fill(&p,src,w-2,h) && !p.locked && dst[0]==0xcc);
+  p.width=dw+2;assert(!oneios_highres_fill(&p,src,w,h) && !p.locked && dst[0]==0xcc);p.width=dw;
+  p.lockError=1;
+  assert(!oneios_highres_fill(&p,src,w,h) && !p.locked && dst[0]==0xcc);
+  p.lockError=0;
+  assert(oneios_highres_fill(&p,src,w,h) && !p.locked);
+  for (size_t row=0;row<dh;++row) {
+    assert(!memcmp(dst+row*stride,src+(row+y0)*w+x,dw));
+    for(size_t col=dw;col<stride;++col) assert(dst[row*stride+col]==0xcc);
+  }
+  for (size_t row=0;row<dh/2;++row) {
+    assert(!memcmp(p.bigUV+row*stride,src+pixels+(row+y0/2)*w+x,dw));
+    for(size_t col=dw;col<stride;++col) assert(p.bigUV[row*stride+col]==0xcc);
+  }
+  p.unlockError=1; assert(!oneios_highres_fill(&p,src,w,h) && !p.locked);
+  free(src);free(dst);
+}
+
 int main(void) {
+  test_highres(5712,4284); test_highres(8160,6120);
   dng_test();
+  PoolValue full = {.type=1, .number=1}, limited = {.type=1, .number=2}, raw = {.type=1, .number=0x62703136u};
+  PoolValue wide = {.type=1, .number=0x100000001LL}, wrong = {.type=3};
+  PoolValue list = {.type=2, .items={&raw,&limited}, .count=2};
+  assert(!oneios_still_pool_allows_nv12(NULL));
+  assert(oneios_still_pool_allows_nv12(&(PoolAttrs){NULL})); // unknown until allocation
+  assert(oneios_still_pool_allows_nv12(&(PoolAttrs){&full}));
+  assert(oneios_still_pool_allows_nv12(&(PoolAttrs){&limited}));
+  assert(!oneios_still_pool_allows_nv12(&(PoolAttrs){&raw}));
+  assert(!oneios_still_pool_allows_nv12(&(PoolAttrs){&wide}));
+  assert(!oneios_still_pool_allows_nv12(&(PoolAttrs){&wrong}));
+  assert(oneios_still_pool_allows_nv12(&(PoolAttrs){&list}));
+  list.count=1; assert(!oneios_still_pool_allows_nv12(&(PoolAttrs){&list}));
+  list.count=0; assert(!oneios_still_pool_allows_nv12(&(PoolAttrs){&list}));
   enum { W=32, H=80, S=48 };
-  uint8_t m[128], samples[W*H*2 + 1];
-  Pixel p = {.width=W,.height=H,.stride=S,.format=1};
+  uint8_t m[128], samples[W*H*2 + 1] = {0};
+  Pixel p = {.width=W,.height=H,.stride=S,.format=1,.planes=2};
+  init(m,0);
+  assert(!oneios_processed_nv12_output(NULL));
+  assert(oneios_processed_nv12_output(&p));
+  p.format = 2; assert(oneios_processed_nv12_output(&p));
+  p.format = 0x78343230u; assert(!oneios_processed_nv12_output(&p));  // x420: 10-bit bi-planar
+  assert(!oneios_raw_render(m,samples,W,H,&p) && strips == 0);
+  p.planes = 1; p.format = 0x62703136u; assert(!oneios_processed_nv12_output(&p)); // bp16: Bayer
+  assert(!oneios_raw_render(m,samples,W,H,&p) && strips == 0);
+  p.format = 1; assert(!oneios_processed_nv12_output(&p));
+  p.planes = 2; p.chromaWidthExtra = 1; assert(!oneios_processed_nv12_output(&p));
+  p.chromaWidthExtra = 0; p.chromaHeightExtra = 1; assert(!oneios_processed_nv12_output(&p));
+  p.chromaHeightExtra = 0;
+  p.stride = W-1; assert(!oneios_processed_nv12_output(&p)); p.stride = S;
+  // Check the geometry contract without allocating full-size buffers.
+  p.width = 4000; p.height = 3000; p.stride = 4096; assert(oneios_processed_nv12_output(&p));
+  p.width = 3000; p.height = 4000; assert(oneios_processed_nv12_output(&p));
+  p.width = 8160; p.height = 6144; p.stride = 8192; assert(!oneios_processed_nv12_output(&p));
+  p.width = W; p.height = H; p.stride = S;
   memset(p.y, 42, sizeof p.y);
   memset(p.uv, 42, sizeof p.uv);
   // Unaligned Bayer data with a red-only signal tests phase and per-site

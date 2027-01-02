@@ -814,6 +814,7 @@ struct Device {
     fd: OwnedFd,
     touch: Option<Touch>,
     native_wake: bool,
+    idle_slots: Option<usize>,
 }
 
 fn resync(fd: RawFd) -> Option<[(i32, i32, i32); SLOTS]> {
@@ -954,6 +955,8 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
     }
 
     let selected_idx = select_touch_candidate(&mt_candidates);
+    let unique_native =
+        mt_candidates.iter().filter(|c| c.direct && !c.stylus && c.name == "sec_touchscreen").count() == 1;
     let selected_cand = selected_idx.and_then(|idx| mt_candidates.iter().find(|c| c.index == idx));
     for cand in &mt_candidates {
         if Some(cand.index) == selected_idx {
@@ -1027,7 +1030,17 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", dev.path, dev.name);
             None
         };
-        out.push(Device { path: dev.path, fd: dev.fd, touch: t, native_wake: wake_enabled });
+        let idle_slots = (touch
+            && unique_native
+            && !is_stylus_device(&dev.key)
+            && dev.direct
+            && dev.name == "sec_touchscreen"
+            && dev.protocol == MtProtocol::B)
+            .then(|| evdev::abs(raw, ABS_MT_SLOT))
+            .flatten()
+            .filter(|axis| axis.minimum == 0 && (0..SLOTS as i32).contains(&axis.maximum))
+            .map(|axis| axis.maximum as usize + 1);
+        out.push(Device { path: dev.path, fd: dev.fd, touch: t, native_wake: wake_enabled, idle_slots });
     }
     out
 }
@@ -1047,6 +1060,7 @@ impl Reader {
         boost: Option<Arc<KgslBoost>>,
         policy: WakePolicy,
         rim: Option<Rim>,
+        idle_parent: Option<&std::path::Path>,
     ) -> Option<Reader> {
         let devices = open_devices(policy, rim);
         if devices.is_empty() {
@@ -1063,9 +1077,12 @@ impl Reader {
         // SAFETY: a fresh descriptor of ours.
         let stop = unsafe { OwnedFd::from_raw_fd(efd) };
         let stop_raw = stop.as_raw_fd();
+        let idle = idle_parent
+            .filter(|_| devices.iter().any(|d| d.idle_slots.is_some()))
+            .and_then(super::touch_idle::Service::new);
         let thread = std::thread::Builder::new()
             .name("xh-ik-input".into())
-            .spawn(move || read_main(devices, stop_raw, panel, on_power_key, boost, policy))
+            .spawn(move || read_main(devices, stop_raw, panel, on_power_key, boost, policy, idle))
             .map_err(|e| loge!("ikernel: input thread: {}", e))
             .ok()?;
         Some(Reader { stop, thread: Some(thread), dt2w_enabled })
@@ -1284,9 +1301,17 @@ pub(crate) fn boost_input_thread() {
     }
 }
 
-fn rebuild_pollfds(devices: &[Device], stop: RawFd, fds: &mut Vec<libc::pollfd>) {
+fn rebuild_pollfds(
+    devices: &[Device],
+    stop: RawFd,
+    idle: Option<&super::touch_idle::Service>,
+    fds: &mut Vec<libc::pollfd>,
+) {
     fds.clear();
     fds.extend(devices.iter().map(|d| libc::pollfd { fd: d.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }));
+    if let Some(service) = idle {
+        fds.push(libc::pollfd { fd: service.fd(), events: libc::POLLIN, revents: 0 });
+    }
     fds.push(libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 });
 }
 
@@ -1297,6 +1322,7 @@ fn read_main(
     on_power_key: Box<dyn Fn() + Send + Sync>,
     boost: Option<Arc<KgslBoost>>,
     policy: WakePolicy,
+    mut idle: Option<super::touch_idle::Service>,
 ) {
     boost_input_thread();
     let mut wake = WakeGesture::new(devices.iter().any(|d| d.native_wake));
@@ -1305,7 +1331,7 @@ fn read_main(
     let mut first_touch = true;
     let mut events = [InputEvent::default(); 64];
     let mut fds = Vec::with_capacity(devices.len() + 1);
-    rebuild_pollfds(&devices, stop, &mut fds);
+    rebuild_pollfds(&devices, stop, idle.as_ref(), &mut fds);
     loop {
         for p in &mut fds {
             p.revents = 0;
@@ -1400,13 +1426,28 @@ fn read_main(
                     }
                 }
             }
+            if d.idle_slots.is_some() {
+                if let Some(s) = idle.as_mut() {
+                    s.activity();
+                }
+            }
+        }
+        // Handle input before the query. If any new event queued during processing, the query also vetoes it.
+        if let Some(s) = idle.as_mut() {
+            if fds[devices.len()].revents & libc::POLLIN != 0 {
+                let native = devices
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, d)| d.idle_slots.filter(|_| !gone.contains(&i)).map(|n| (d.fd.as_raw_fd(), n)));
+                s.answer_one(native);
+            }
         }
         if !gone.is_empty() {
             for i in gone.into_iter().rev() {
                 logi!("ikernel: input {} is gone", devices[i].path);
                 devices.remove(i);
             }
-            rebuild_pollfds(&devices, stop, &mut fds);
+            rebuild_pollfds(&devices, stop, idle.as_ref(), &mut fds);
         }
     }
 }

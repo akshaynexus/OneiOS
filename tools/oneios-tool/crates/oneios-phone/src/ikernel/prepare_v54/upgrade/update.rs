@@ -90,7 +90,7 @@ pub(in crate::ikernel) fn update(stage: &Path, check: bool) -> Result<()> {
         );
         verify_root(&stage.join("runtime/bin/ikernel"), &root)?;
         let model = guest::android_model()?;
-        let payload = guest::Payload::load(stage, &config, &model, BUILD)?;
+        let payload = guest::Payload::preflight(stage, &config, &model, BUILD)?;
         payload.require_companion(stage)?;
         let inputs = download_dir(stage)?;
         let manifest = inputs.join("profile.toml");

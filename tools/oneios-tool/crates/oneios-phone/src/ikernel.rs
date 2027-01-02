@@ -1289,12 +1289,6 @@ pub fn prepare_24c69_root_for_gsi(adb: &Adb, firmware_dir: Option<&Path>, check:
     prepare_v54::remote_with_options(adb, firmware_dir, Some(oneios_fwprep::install::V54_24C69_BUILD), check, false)
 }
 
-/// On-device / local entrypoint for preparing a fresh first-time iOS 27.3 (`24C69`) iKernel root
-/// inside `stage` (used by `phone gsi` local flows and host integration tests).
-pub fn prepare_24c69_root_local_for_gsi(stage: &Path, firmware_dir: Option<&Path>, check: bool) -> Result<()> {
-    prepare_v54::local_for_build(stage, firmware_dir, Some(oneios_fwprep::install::V54_24C69_BUILD), check, false)
-}
-
 pub fn stage(adb: &Adb, dir: &Path) -> Result<()> {
     let files = stage_files(dir)?;
     adb.refuse_in_session()?;
@@ -2206,9 +2200,69 @@ else echo '@@REPLAYKIT_PREFS skip'; fi
     )
 }
 
+// A qualified S26 standby kit pins its installed ISP to the staged runtime.
+// Do not report success for a manual replacement the next prepare will undo.
+// Run before updating any item, for full sync as well as --camera-only.
+fn camera_provider_update_guard(candidate_sha: &str) -> String {
+    let member = format!("{}/{V54_CAMERA_PROVIDER}", pack::IKERNEL_GUEST);
+    let standby = oneios_fwprep::camera::CAMERA_STANDBY_VIDEO_MARKER;
+    format!(
+        r#"model=$(getprop ro.product.model)
+[ -n "$model" ] || {{ echo '@@REFUSED cannot identify camera host'; exit 1; }}
+case "$model" in
+SM-S948*)
+    m="$S/runtime.sha256"
+    f="$S/runtime/{member}"
+    if [ -e "$m" ] || [ -L "$m" ]; then
+        [ -f "$m" ] && [ ! -L "$m" ] || {{ echo '@@REFUSED invalid camera runtime manifest'; exit 1; }}
+        expected=$(awk -v p='{member}' '$2 == p {{print $1}}' "$m")
+        if [ -n "$expected" ]; then
+            [ -f "$f" ] && [ ! -L "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$expected" ] || {{ echo '@@REFUSED staged ISP does not match the runtime manifest'; exit 1; }}
+        fi
+        if [ -f "$f" ] && [ ! -L "$f" ] && grep -aFq '{standby}' "$f"; then
+            [ "$expected" = '{candidate_sha}' ] || {{ echo '@@REFUSED this S26 standby kit pins the camera provider; stage the matching runtime before installing a different ISP'; exit 1; }}
+        fi
+    fi
+    ;;
+esac
+"#
+    )
+}
+
+// A manual V54 camera profile is generated from ordinary HAL inventory, not a
+// qualified PRIVATE receipt. Never leave its replacement paired with a "current"
+// discovery stamp. Opening one inode for the read and append preserves metadata
+// and cannot rewrite a newer release installed via rename during the operation.
+fn private_profile_sync_guard() -> String {
+    use prepare_v54::guest::{CAMERA_PENDING, CAMERA_PRIVATE_VIDEO_STAMP, PREVIOUS_PRIVATE_VIDEO_STAMP, STAMP};
+    format!(
+        r#"mark_private_camera_pending() (
+    f="$S/ikernel-root/{STAMP}"
+    if [ ! -e "$f" ]; then [ ! -L "$f" ]; return; fi
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] && [ "$(stat -c %s "$f")" -le 4096 ] || {{ echo '@@REFUSED invalid installed camera stamp'; return 1; }}
+    exec 8<>"$f" || return 1
+    old=$(cat <&8) || return 1
+    case "$old" in *'{CAMERA_PENDING}') return 0 ;; esac
+    case "$old:" in
+        *'{CAMERA_PRIVATE_VIDEO_STAMP}:'*|*'{PREVIOUS_PRIVATE_VIDEO_STAMP}:'*) printf %s '{CAMERA_PENDING}' >&8 ;;
+    esac
+)
+"#
+    )
+}
+
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
+    if items.iter().any(|item| item.in_root && item.rel == V54_CAMERA) {
+        // prepare-v54 protects its profile+stamp transaction with File::try_lock
+        // on the stage *directory*. Keep that same flock until this shell exits.
+        s += "exec 9<\"$S\"\nflock -n 9 || { echo '@@REFUSED another V54 preparation or camera sync is running'; exit 1; }\n";
+        s += &private_profile_sync_guard();
+    }
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
+    if let Some(provider) = items.iter().find(|item| item.in_root && item.rel == V54_CAMERA_PROVIDER) {
+        s += &camera_provider_update_guard(&provider.sha256);
+    }
     // Only a targeted update supplies the original Island hash. sync-v54 also
     // supports first-time installation, including the launchd entry.
     if let Some((rel, hash)) = original_files.iter().find(|(rel, _)| rel == ISLAND_LIB.trim_start_matches('/')) {
@@ -2248,6 +2302,11 @@ expected=$(awk -v p='{rel}' '$2 == p {{print $1}}' runtime.sha256)
             sha = item.sha256,
             rel = item.rel,
         );
+        if item.in_root && item.rel == V54_CAMERA {
+            // A failed copy may cost one extra probe; the reverse ordering can
+            // leave a changed profile permanently certified after interruption.
+            s += "mark_private_camera_pending\n";
+        }
         if is_network_seed(item) {
             // fwprep generated defaults against an empty local directory. Existing
             // iOS Wi-Fi settings, DNS and interface IDs belong to the guest. Never
@@ -2328,7 +2387,7 @@ fi
         }
         s += &format!(
             "mkdir -p \"$(dirname \"{dst}\")\"\n\
-             cp \"{src}\" \"{dst}.part\" && chown root:root \"{dst}.part\" && chmod {mode} \"{dst}.part\" && mv -f \"{dst}.part\" \"{dst}\"\n",
+             cp \"{src}\" \"{dst}.part\" && chown root:root \"{dst}.part\" && chmod {mode} \"{dst}.part\" && mv -f \"{dst}.part\" \"{dst}\" || exit 1\n",
             mode = item.mode,
         );
         if !item.in_root {
@@ -3203,7 +3262,7 @@ pub fn sync_v54_extra_items(
         }
         items.push(UpdateItem {
             local: provider.to_path_buf(),
-            rel: "System/Library/MediaCapture/ISP.mediacapture".into(),
+            rel: V54_CAMERA_PROVIDER.into(),
             sha256: String::new(),
             mode: "0755",
             in_root: true,
@@ -3264,6 +3323,7 @@ pub fn sync_v54_cleanup_script() -> &'static str {
 enum CellularHost {
     S25Ultra,
     S26Ultra,
+    S26UltraUnsupported,
     Other,
 }
 
@@ -3282,12 +3342,21 @@ fn cellular_host(model: &str, device: &str, soc_model: &str) -> CellularHost {
     }
 }
 
+fn qualified_cellular_host(host: CellularHost, android_release: &str) -> CellularHost {
+    if host == CellularHost::S26Ultra && android_release != "17" {
+        CellularHost::S26UltraUnsupported
+    } else {
+        host
+    }
+}
+
 fn sync_native_cellular_for_host(conf: &str, host: CellularHost) -> Result<bool> {
     let native = session_flag_opt(conf, "native-cellular")?;
-    let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(false);
+    let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(true);
     Ok(match host {
         CellularHost::S25Ultra => native.unwrap_or(true),
         CellularHost::S26Ultra => s26 && native != Some(false),
+        CellularHost::S26UltraUnsupported => false,
         CellularHost::Other => native.unwrap_or(false),
     })
 }
@@ -3296,10 +3365,12 @@ fn sync_native_cellular_for_host(conf: &str, host: CellularHost) -> Result<bool>
 // same order as configured_root, without importing image identity preferences.
 const CELLULAR_SNAPSHOT: &str = r#"
 printf '@@V54_CELLULAR\t%s\t%s\t%s\n' "$(getprop ro.product.model)" "$(getprop ro.product.device)" "$(getprop ro.soc.model)"
+printf '@@V54_ANDROID_RELEASE\t%s\n' "$(getprop ro.build.version.release)"
 I=/data/local/tmp/oneios/image
 for F in "$I/xnuhost.conf" "$I/overlay/userland/xnuhost.conf"; do
     if [ -f "$F" ] && [ ! -L "$F" ]; then
-        sed -n 's/^[[:space:]]*native-cellular=/@@V54_IMAGE native-cellular=/p' "$F"
+        sed -n -e 's/^[[:space:]]*native-cellular=/@@V54_IMAGE native-cellular=/p' \
+               -e 's/^[[:space:]]*s26-cellular=/@@V54_IMAGE s26-cellular=/p' "$F"
         echo
     fi
 done
@@ -3312,9 +3383,14 @@ fn sync_native_cellular_from_snapshot(snapshot: &str, conf: &str) -> Result<bool
         (Some(model), Some(device), Some(soc), None) => cellular_host(model.trim(), device.trim(), soc.trim()),
         _ => CellularHost::Other,
     };
-    if host == CellularHost::S25Ultra {
+    let android = snapshot.lines().find_map(|line| line.strip_prefix("@@V54_ANDROID_RELEASE\t")).unwrap_or_default();
+    let host = qualified_cellular_host(host, android.trim());
+    if matches!(host, CellularHost::S25Ultra | CellularHost::S26Ultra | CellularHost::S26UltraUnsupported) {
         let mut settings = String::new();
         for line in snapshot.lines().filter_map(|line| line.strip_prefix("@@V54_IMAGE ")) {
+            if host == CellularHost::S25Ultra && !line.starts_with("native-cellular=") {
+                continue;
+            }
             settings.push_str(line);
             settings.push('\n');
         }
@@ -3335,7 +3411,14 @@ fn current_cellular_host() -> CellularHost {
             .map(|value| value.trim().to_owned())
     };
     match (property("ro.product.model"), property("ro.product.device"), property("ro.soc.model")) {
-        (Some(model), Some(device), Some(soc_model)) => cellular_host(&model, &device, &soc_model),
+        (Some(model), Some(device), Some(soc_model)) => {
+            let host = cellular_host(&model, &device, &soc_model);
+            if host == CellularHost::S26Ultra {
+                qualified_cellular_host(host, &property("ro.build.version.release").unwrap_or_default())
+            } else {
+                host
+            }
+        }
         _ => CellularHost::Other,
     }
 }
@@ -3701,7 +3784,7 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
 ///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
 ///    atomically with SHA-256 verification. CommCenter defaults on for the matched S25 Ultra. The matched
-///    S26 Ultra requires `s26-cellular=1`. Elsewhere use `native-cellular=1`. Explicit `native-cellular=0` wins.
+///    S26 Ultra automatically enables matched native cellular; other phones use their existing policy. Explicit off wins.
 /// 3. Rebuilds the V54 rear groups and front camera from the saved original for HAL video, MultiCam and microphone input
 ///    and 12 MP stills. Seeds JPEG only if Camera has no saved format.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
@@ -3740,11 +3823,20 @@ const CAMERA_INVENTORY: &str = r#"
 if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi
 ctl=/data/local/tmp/oneios/runtime/bin/camctl
 [ ! -L "$ctl" ] || exit 2
-if [ ! -x "$ctl" ] || ! grep -aFq oneios-camera-v1 "$ctl"; then
+if [ ! -e "$ctl" ]; then echo @@NO_INVENTORY; exit 0; fi
+[ -f "$ctl" ] && [ -r "$ctl" ] && [ -x "$ctl" ] || exit 2
+if grep -aFq oneios-camera-v1 "$ctl"; then :; else
+    [ "$?" = 1 ] || exit 2
     echo @@NO_INVENTORY
     exit 0
 fi
-exec toybox timeout -k 1 12 "$ctl" --backend hal inventory
+set --
+if grep -aFq oneios-camera-control-caps-v1 "$ctl"; then
+    set -- --control-caps
+else
+    [ "$?" = 1 ] || exit 2
+fi
+exec toybox timeout -k 1 12 "$ctl" "$@" --backend hal inventory
 "#;
 
 fn camera_lens_map(
@@ -3776,6 +3868,7 @@ fn camera_lens_map(
     Ok(lenses)
 }
 
+const V54_CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 const V54_CAMERA: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
 const CAMERA_AUDIO_DRIVER: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio";
 const CAMERA_MIC_FIFO: &str = "/dev/idroid-mic-pcm";
@@ -3793,6 +3886,7 @@ fn camera_requires_the_driver_input_endpoint() {
 fn camera_profile_item(
     adb: &Adb,
     audio: Option<&Path>,
+    provider: Option<&Path>,
     camera_lenses: CameraLenses,
     source: &[u8],
     work: &Path,
@@ -3816,8 +3910,30 @@ fn camera_profile_item(
             adb.root(&format!("test \"$ONEIOS_IKERNEL_MIC\" != 0 && grep -aq {CAMERA_MIC_FIFO} {STAGE}/ikernel-root/{CAMERA_AUDIO_DRIVER}"))?.ok()
         };
     let input = oneios_fwprep::camera::CameraMicrophone::idroid_pcm(microphone);
-    let patched = oneios_fwprep::camera::configure_camera_profile_with_input(source, &lenses, model.trim(), input)
-        .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
+    // The manual sync transaction may explicitly replace ISP.mediacapture.
+    // Match the provider that will be installed, never its previous version.
+    let standby_marker = oneios_fwprep::camera::CAMERA_STANDBY_VIDEO_MARKER;
+    let camera_standby = model.trim().starts_with("SM-S948")
+        && if let Some(path) = provider {
+            fs::read(path)?.windows(standby_marker.len()).any(|w| w == standby_marker.as_bytes())
+        } else {
+            let path = format!("{STAGE}/ikernel-root/System/Library/MediaCapture/ISP.mediacapture");
+            // Existing manual provider updates are allowed. Only qualify a
+            // readable regular installed provider carrying the contract marker.
+            adb.root(&format!("test -f '{path}' && test ! -L '{path}' && grep -aFq '{standby_marker}' '{path}'"))?.ok()
+        };
+    let patched = oneios_fwprep::camera::configure_camera_profile_with_standby_video(
+        source,
+        &lenses,
+        model.trim(),
+        input,
+        camera_standby,
+    )
+    .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
+    ensure!(
+        !model.trim().starts_with("SM-S948") || oneios_fwprep::camera::s26_movie_profile_current(&patched, false),
+        "S26 camera profile has an invalid movie declaration"
+    );
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;
     Ok(UpdateItem { local: cam_out, rel: V54_CAMERA.into(), sha256: String::new(), mode: "0644", in_root: true })
@@ -3852,7 +3968,6 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         Some(dir) => collect_oneios_app_items(dir)?,
         None => Vec::new(),
     };
-    let extra_items = sync_v54_extra_items(audio_driver, camera_provider, gpsd)?;
     let work = std::env::temp_dir().join(format!("oneios-sync-v54-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::DirBuilder::new().mode(0o700).create(&work)?;
@@ -3863,6 +3978,18 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     let _guard = WorkGuard(&work);
+    // Snapshot the explicit ISP artifact once: the marker used to generate
+    // the profile and the SHA-verified provider sent by update_staged must
+    // come from the same bytes, even if a concurrent build updates the source.
+    let snapshot = camera_provider
+        .map(|provider| -> Result<PathBuf> {
+            let target = work.join("ISP.mediacapture");
+            fs::copy(provider, &target)?;
+            Ok(target)
+        })
+        .transpose()?;
+    let camera_provider = snapshot.as_deref();
+    let extra_items = sync_v54_extra_items(audio_driver, camera_provider, gpsd)?;
     if camera_only {
         use crate::adb::STAGE;
         // A pending guest refresh would overwrite both camera files on the next switch.
@@ -3882,7 +4009,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
             bail!("--camera-only requires the original V54 profile saved by a full sync");
         }
         let mut items = extra_items;
-        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &original.stdout, &work)?);
+        items.push(camera_profile_item(adb, audio_driver, camera_provider, camera_lenses, &original.stdout, &work)?);
         for item in &mut items {
             item.sha256 = sha256_file_local(&item.local)?;
         }
@@ -4289,7 +4416,14 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     if has_v54_cam {
-        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
+        items.push(camera_profile_item(
+            adb,
+            audio_driver,
+            camera_provider,
+            camera_lenses,
+            &fs::read(&cam_orig_local)?,
+            &work,
+        )?);
     }
     items.extend(oneios_app_items);
     for (name, local) in pulled_sb_icons {
@@ -5852,8 +5986,52 @@ esac
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s25_ultra() {
+    fn camera_inventory_runs_once_for_old_new_and_failing_camctl() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("oneios-cap-selection-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = oneios_common::job::temp(&dir);
+        let ctl = dir.join("camctl");
+        let toybox = dir.join("toybox");
+        fs::write(&toybox, b"#!/bin/sh\ntest \"$1\" = timeout || exit 77\nshift 4; exec \"$@\"\n").unwrap();
+        fs::set_permissions(&toybox, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let script = format!(
+            "pidof() {{ return 1; }}\n{}",
+            CAMERA_INVENTORY.replace("ctl=/data/local/tmp/oneios/runtime/bin/camctl", "ctl=$TEST_CAMCTL")
+        );
+        for (marker, code, args) in [
+            ("", "0", "--backend hal inventory"),
+            ("oneios-camera-control-caps-v1", "0", "--control-caps --backend hal inventory"),
+            ("oneios-camera-control-caps-v1", "42", "--control-caps --backend hal inventory"),
+        ] {
+            fs::write(&ctl, format!("#!/bin/sh\n# oneios-camera-v1 {marker}\nprintf '%s\\n' \"$*\"\nexit {code}\n"))
+                .unwrap();
+            fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+            let out =
+                Command::new("sh").args(["-c", &script]).env("PATH", &path).env("TEST_CAMCTL", &ctl).output().unwrap();
+            assert_eq!(out.status.code(), Some(code.parse::<i32>().unwrap()));
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{args}\n"));
+        }
+        // A missing legacy helper is optional; a present invalid helper is not
+        // "old". Never run grep on a directory or silently adopt other lenses.
+        for (candidate, status, stdout) in [(dir.join("missing"), 0, "@@NO_INVENTORY\n"), (dir.clone(), 2, "")] {
+            let out = Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", &path)
+                .env("TEST_CAMCTL", candidate)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(status));
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), stdout);
+        }
+    }
+
+    #[test]
+    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s25_and_s26_ultra() {
         use CellularHost::*;
         for model in ["SM-S938B", "SM-S938U1", "sm-s938n"] {
             let host = cellular_host(model, "pa3q", "sm8750");
@@ -5881,11 +6059,11 @@ esac
         }
         let s26 = cellular_host("SM-S948B", "m3q", "SM8850");
         assert_eq!(s26, S26Ultra);
-        assert!(!sync_native_cellular_for_host("", s26).unwrap());
+        assert!(sync_native_cellular_for_host("", s26).unwrap());
         assert!(sync_native_cellular_for_host("s26-cellular=1", s26).unwrap());
         assert!(!sync_native_cellular_for_host("s26-cellular=0", s26).unwrap());
         assert!(!sync_native_cellular_for_host("native-cellular=0", s26).unwrap());
-        assert!(!sync_native_cellular_for_host("native-cellular=1", s26).unwrap());
+        assert!(sync_native_cellular_for_host("native-cellular=1", s26).unwrap());
     }
 
     #[test]
@@ -5926,10 +6104,31 @@ esac
     }
 
     #[test]
+    fn sync_v54_s26_cellular_respects_image_overlay_and_user_settings() {
+        let props = "@@V54_CELLULAR\tSM-S948B\tm3q\tSM8850\n";
+        assert!(!sync_native_cellular_from_snapshot(props, "").unwrap());
+        assert!(!sync_native_cellular_from_snapshot(&format!("{props}@@V54_ANDROID_RELEASE\t16\n"), "").unwrap());
+        assert!(!sync_native_cellular_from_snapshot(
+            &format!("{props}@@V54_ANDROID_RELEASE\t16\n"),
+            "native-cellular=1\ns26-cellular=1"
+        )
+        .unwrap());
+        let props = format!("{props}@@V54_ANDROID_RELEASE\t17\n");
+        assert!(sync_native_cellular_from_snapshot(&props, "").unwrap());
+        let image = format!("{props}@@V54_IMAGE s26-cellular=0\n");
+        assert!(!sync_native_cellular_from_snapshot(&image, "").unwrap());
+        assert!(sync_native_cellular_from_snapshot(&image, "s26-cellular=1").unwrap());
+        let overlay = format!("{image}@@V54_IMAGE s26-cellular=1\n@@V54_IMAGE native-cellular=0\n");
+        assert!(!sync_native_cellular_from_snapshot(&overlay, "").unwrap());
+        assert!(sync_native_cellular_from_snapshot(&overlay, "native-cellular=1").unwrap());
+        assert!(!sync_native_cellular_from_snapshot(&overlay, "native-cellular=1\ns26-cellular=0").unwrap());
+    }
+
+    #[test]
     fn sync_v54_reads_native_cellular_from_session_config() {
         use CellularHost::*;
         assert!(!sync_native_cellular_for_host("", Other).unwrap());
-        assert!(!sync_native_cellular_for_host(
+        assert!(sync_native_cellular_for_host(
             "# native-cellular=1\n# s26-cellular=1\nother-native-cellular=1\n",
             S26Ultra
         )
@@ -6106,6 +6305,37 @@ identity-udid-version=2
         }
         let invalid = marshal_binary(&dict([("iconLists", strs(&["not a page"]))])).unwrap();
         assert!(pin_bundle_in_icon_state(&invalid, ONEIOS_APP_BUNDLE_ID).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn camera_only_rejects_unpersistable_isp_before_writing() {
+        let dir = std::env::temp_dir().join(format!("oneios-isp-pinned-{}", std::process::id()));
+        let _guard = oneios_common::job::temp(&dir);
+        let rel = format!("{}/{V54_CAMERA_PROVIDER}", pack::IKERNEL_GUEST);
+        let file = dir.join("runtime").join(&rel);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, oneios_fwprep::camera::CAMERA_STANDBY_VIDEO_MARKER).unwrap();
+        let sha = sha256_file_local(&file).unwrap();
+        fs::write(dir.join("runtime.sha256"), format!("{sha}  {rel}\n")).unwrap();
+        let other = oneios_common::sha256_hex(b"new ISP");
+        let run = |model: &str, candidate: &str| {
+            let command = format!(
+                "set -e\nS=$PWD\ngetprop() {{ echo {model}; }}\n{}echo install",
+                camera_provider_update_guard(candidate)
+            );
+            std::process::Command::new("sh").current_dir(&dir).args(["-c", &command]).output().unwrap()
+        };
+        let refused = run("SM-S948B", &other);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("@@REFUSED"));
+        assert!(!String::from_utf8_lossy(&refused.stdout).lines().any(|line| line == "install"));
+        assert!(run("SM-S948B", &sha).status.success());
+        assert!(run("SM-S928B", &other).status.success());
+        fs::write(&file, b"stale runtime").unwrap();
+        assert!(!run("SM-S948B", &sha).status.success());
+        fs::remove_file(dir.join("runtime.sha256")).unwrap();
+        assert!(run("SM-S948B", &other).status.success(), "legacy unpinned kit");
     }
 
     #[test]

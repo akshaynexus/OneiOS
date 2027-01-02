@@ -28,9 +28,10 @@ had used `IKERNEL_QUEUE_DISPLAY=1` only on S24 Ultra.
 - Refresh `stream_outputs()` after the S24 Ultra standby return. Bound pool
   allocation, check NV12 and recheck stop after each handler. Preserve
   feedback, raw sensors, still queue and metadata. [#2842](https://github.com/tiann/iDroid/commit/218c9cd)
-- The Rust kernel lacks `/dev/idroid-camera-encoder`. Exclude `encoder.m`,
-  keep `base.h` beside the provider and return false from
-  `cameraEncoderStarting()`. [#2746](https://github.com/tiann/iDroid/commit/889bb6c)
+- The Rust kernel lacks `/dev/idroid-camera-encoder`. Exclude `encoder.m`
+  and keep `base.h` beside the provider. The standalone provider reports
+  bounded pool pressure rather than assuming encoder startup.
+  [#2746](https://github.com/tiann/iDroid/commit/889bb6c)
 - Retain UDP bind retries [#2565](https://github.com/tiann/iDroid/commit/b611f72). At this pin `lease.inc` replaced upstream
   DNS4 and proxy publication ([#2317](https://github.com/tiann/iDroid/commit/2efbaf1) [#3358](https://github.com/tiann/iDroid/commit/a4f6873)). Hash three installer headers
   in the build stamp.

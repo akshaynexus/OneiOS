@@ -125,6 +125,32 @@ deadlocks. Set close-on-exec and discard traffic from a killed helper.
    even if Android is blocked. Never kill a reaped PID or count a stop as a
    hang. The helper needs no access to One UI user data.
 
+### Native UHD24/30/60 input arena
+
+Native iKernel exact packed 3840×2160 NV12 at 24, 30 or 60 FPS may negotiate the
+helper's `RAW1` input arena; UHD24 and UHD30 additionally require `U241` and `U301`,
+respectively, in the successful OPEN reply. New UHD24 admission is limited to
+physical Galaxy S26 Ultra (`SM-S948*`) on Android and excludes all-intra sessions. The host offers one read-only sealed memfd with four 12,441,600-byte
+slots to a single session and waits for `RAW_READY`. Older peers or an unavailable
+arena before admission keep byte-stream FEED; admitted sessions never mix modes. Each published
+slot/sequence is released only after synchronous backend input copy and feed/poll;
+retirement waits for releases and `RAW_CLOSED`, or retires the failed helper socket.
+
+Once a free slot is reserved, the host can receive the remaining OCDC payload
+in bounded nonblocking reads directly into it. Only complete exact-size frames
+publish a lease. A refused direct reservation leaves the whole OCDC packet on
+the ordinary buffered ingress path (still staged in RAW1 if admitted). Malformed,
+cancelled or disconnected partial input drops the
+unpublished slot; a helper fault closes the connection rather than replaying
+fragments. This removes the extra host Vec-to-arena copy, not the OCDC socket
+transfer or MediaCodec input copy. It does not change the guest wire or budgets.
+
+Bounded persistent copy strips place exact native FHD30/60 and UHD24/30/60 NV12 into
+MediaCodec, retaining padded row/plane geometry; HD does not use RAW1. Other
+rates, formats (including P010), hosted paths, and screen/AirPlay retain their
+existing transport. Stage timings and shared-input/lease counters measure
+transport costs, not recorded handset FPS.
+
 ### Diagnose a stalled open
 
 [Helper startup](helper.rs) clears the blocked `SIGRTMIN` through `+3` mask

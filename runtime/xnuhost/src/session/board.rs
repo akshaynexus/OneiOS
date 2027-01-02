@@ -491,10 +491,9 @@ impl Session {
                 }
             };
             if !self.bridges.native_cellular_candidate
-                && config
-                    .host
-                    .as_ref()
-                    .is_some_and(|host| matches!(host.0.name, "galaxy-s24-ultra" | "galaxy-s25-ultra" | "galaxy-s26"))
+                && config.host.as_ref().is_some_and(|host| {
+                    matches!(host.0.name, "galaxy-s24-ultra" | "galaxy-s25-ultra" | "galaxy-s26" | "galaxy-s26-ultra")
+                })
             {
                 if let Err(why) = eligibility {
                     logi!("cellular: keeping existing network path ({why})");

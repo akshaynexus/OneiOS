@@ -78,18 +78,41 @@ impl Ended {
     }
 }
 
-fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) {
+fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) -> bool {
     let still_packed = core.still_size().map_or(0, |(w, h)| msg::pack_dims(w as u32, h as u32));
+    // FVM1: upper half carries the last sequence *before* this stream. The host
+    // discards old in-flight publications even when restarting the very same role.
+    let stats = core.stats();
+    let start_floor = stats.sequence.saturating_sub(stats.frames);
     let state = Msg {
         status: status as u32,
-        a: u32::from(core.running()),
+        a: if status == 0 && core.logical_photo_running() {
+            msg::LOGICAL_PHOTO_CAP_V1
+        } else {
+            u32::from(core.running())
+        },
         b: core.width() as u32,
         c: core.height() as u32,
         d: core.fps() as u32,
-        seq: u64::from(still_packed),
+        seq: (start_floor << 32) | u64::from(still_packed),
         ..Msg::new(Kind::State)
     };
-    let _ = msg::send(channel, &state, &[], None);
+    msg::send(channel, &state, &[], None).is_ok()
+}
+
+fn terminal_photo24_still_error(error: i32) -> bool {
+    // An in-flight shutter or not-yet-ready preview is not a broken 24MP graph.
+    matches!(error, libc::EIO | libc::ENOSYS)
+}
+
+#[cfg(test)]
+#[test]
+fn busy_photo24_shutter_is_not_a_terminal_graph_failure() {
+    for error in [libc::EBUSY, libc::EAGAIN, libc::EINVAL] {
+        assert!(!terminal_photo24_still_error(error));
+    }
+    assert!(terminal_photo24_still_error(libc::EIO));
+    assert!(terminal_photo24_still_error(libc::ENOSYS));
 }
 
 /// The helper's main: its exit code.
@@ -194,17 +217,88 @@ pub fn main() -> i32 {
         return 1;
     }
     // One camera per role goes to the guest; the cameras without a role stay the helper's.
+    let mut fixed_video_map = 0;
     let list: Vec<OcCamera> = core
         .cameras()
         .iter()
         .filter(|c| c.role != Role::Other && c.role != Role::None)
         .take(OC_MAX_CAMERAS as usize)
-        .map(|c| c.to_wire())
+        .map(|c| {
+            fixed_video_map |= c.fixed_video_map();
+            c.to_wire()
+        })
         .collect();
     let payload: Vec<u8> = list.iter().flat_map(|c| c.as_bytes().to_vec()).collect();
     let steps = core.default_torch_camera().map_or(0, |i| core.cameras()[i].flash_max_level.max(1) as u32);
-    let _ = msg::send(channel, &Msg { a: list.len() as u32, b: steps, ..Msg::new(Kind::Cameras) }, &payload, None);
+    // Each mode is checked against the actual calibrated parent, not inferred from a maximum width or FPS.
+    // Send LGV2 first, then LGV1 (only if UHD30 qualifies), before Cameras releases the host's list wait.
+    // An old host ignores LGV2 and still receives its original exact UHD30 advertisement last.
+    let mut logical_modes = 0u16;
+    let mut private_modes = 0u16;
+    if let Some(i) = core.by_role(Role::Wide as u32) {
+        if let Some(geometry) = core.logical_photo_geometry(i) {
+            let _ = msg::send(channel, &msg::logical_photo_capability(geometry), &[], None);
+        }
+        let highres = core.highres_photo_modes(i);
+        if let Some(capability) = msg::highres_photo_capability(highres) {
+            cam_log!("oneios-camera-photo-hires-v1 LPH2 exact qualified mask={:#x}", capability.c);
+            let _ = msg::send(channel, &capability, &[], None);
+        }
+        if highres & 1 != 0 {
+            cam_log!("oneios-camera-photo-hires-v2 LPH3 calibrated logical 24MP");
+            let _ = msg::send(channel, &msg::logical_highres_photo_capability(), &[], None);
+        }
+        for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
+            for fps in crate::proto::FIXED_VIDEO_RATES {
+                if core.logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES {
+                    logical_modes |= msg::logical_video_mode_bit(w, h, fps).unwrap_or(0);
+                }
+                if core.private_logical_video_roles(i, w as i32, h as i32, fps as i32) == msg::LOGICAL_VIDEO_REAR_ROLES
+                {
+                    private_modes |= msg::logical_video_mode_bit(w, h, fps).unwrap_or(0);
+                }
+            }
+        }
+    }
+    if std::env::var_os("ONEIOS_CAMERA_PRIVATE_VIDEO").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        cam_log!("LPV1 static eligible PRIVATE mode mask={private_modes:#05x} (not measured capture)");
+    }
+    // An old LPV1 host rejects a mask containing an unknown bit as a
+    // whole. Keep the original 30/60 subset separately before the new
+    // 24 bits, which current hosts merge from the second receipt.
+    let normal24 = msg::logical_video_mode_bit(1920, 1080, 24).unwrap_or(0)
+        | msg::logical_video_mode_bit(3840, 2160, 24).unwrap_or(0);
+    if private_modes & normal24 != 0 {
+        if let Some(legacy) = msg::private_video_capability(private_modes & !normal24) {
+            let _ = msg::send(channel, &legacy, &[], None);
+        }
+    }
+    if let Some(capability) = msg::private_video_capability(private_modes) {
+        let _ = msg::send(channel, &capability, &[], None);
+    }
+    if let Some(capability) = msg::logical_video_capability_v2(logical_modes) {
+        let _ = msg::send(channel, &capability, &[], None);
+    }
+    let (w, h, fps) = msg::LOGICAL_VIDEO_MODE;
+    if msg::logical_video_mode_bit(w, h, fps).is_some_and(|bit| logical_modes & bit != 0) {
+        if let Some(capability) = msg::logical_video_capability(u32::from(msg::LOGICAL_VIDEO_REAR_ROLES)) {
+            let _ = msg::send(channel, &capability, &[], None);
+        }
+    }
+    let _ = msg::send(
+        channel,
+        &Msg {
+            a: list.len() as u32,
+            b: steps,
+            c: crate::proto::FIXED_VIDEO_MAP_V1,
+            seq: fixed_video_map,
+            ..Msg::new(Kind::Cameras)
+        },
+        &payload,
+        None,
+    );
 
+    let mut logical_active = false;
     while !QUIT.load(Ordering::Relaxed) {
         let mut wait = [
             libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
@@ -215,6 +309,7 @@ pub fn main() -> i32 {
         let poll_errno = xh_core::sys::errno();
         let error = ended.take();
         if error != 0 && core.running() {
+            logical_active = false;
             core.stop();
             send_state(channel, &core, error);
         }
@@ -237,23 +332,72 @@ pub fn main() -> i32 {
             continue;
         }
         match Kind::from_wire(message.kind) {
+            Some(Kind::StartLogicalPhoto) => {
+                let rc = (|| {
+                    if message.a != Role::Wide as u32 {
+                        return Err(libc::EINVAL);
+                    }
+                    let index = core.by_role(message.a).ok_or(libc::ENODEV)?;
+                    let still = msg::unpack_dims(message.status).ok_or(libc::EINVAL)?;
+                    let zoom = u32::try_from(message.seq).map_err(|_| libc::EINVAL)?;
+                    core.start_logical_photo_at(index, ((message.b, message.c), still), message.d, zoom)
+                })();
+                logical_active = rc.is_ok();
+                send_state(channel, &core, rc.err().unwrap_or(0));
+            }
             Some(Kind::Start) => {
                 let still = msg::unpack_dims(message.status).map(|(w, h)| (w as i32, h as i32));
+                let fixed = message.seq & msg::START_FLAG_FIXED_FPS != 0;
+                let raw = message.seq & msg::START_FLAG_RAW_STILL != 0;
+                let exact = message.seq & msg::START_FLAG_EXACT_VIDEO != 0;
+                let logical = message.seq & msg::START_FLAG_LOGICAL_VIDEO != 0;
+                let private = message.seq & msg::START_FLAG_PRIVATE_VIDEO != 0;
                 let rc = match core.by_role(message.a) {
+                    Some(_) if message.seq & !msg::START_FLAGS_SUPPORTED != 0 => Err(libc::EINVAL),
+                    Some(_) if private && (!logical || !(600..=5000).contains(&message.status)) => Err(libc::EINVAL),
+                    Some(_)
+                        if logical
+                            && (message.seq
+                                != (msg::START_FLAG_LOGICAL_VIDEO
+                                    | msg::START_FLAG_EXACT_VIDEO
+                                    | msg::START_FLAG_FIXED_FPS
+                                    | if private { msg::START_FLAG_PRIVATE_VIDEO } else { 0 })
+                                || (message.status != 0 && !(600..=5000).contains(&message.status))
+                                || message.a != Role::Wide as u32
+                                || msg::logical_video_mode_bit(message.b, message.c, message.d).is_none_or(
+                                    |bit| (if private { private_modes } else { logical_modes }) & bit == 0,
+                                )) =>
+                    {
+                        Err(libc::EINVAL)
+                    }
+                    Some(i) if logical => {
+                        let (w, h, fps) = (message.b as i32, message.c as i32, message.d as i32);
+                        if private {
+                            core.start_private_logical_video_at(i, w, h, fps, message.status)
+                        } else if message.status == 0 {
+                            core.start_logical_video(i, w, h, fps)
+                        } else {
+                            core.start_logical_video_at(i, w, h, fps, message.status)
+                        }
+                    }
+                    Some(_) if exact && (!fixed || raw || still.is_some()) => Err(libc::EINVAL),
+                    Some(i) if exact => core.start_fixed_video(i, message.b as i32, message.c as i32, message.d as i32),
                     Some(i) => core.start_with_raw_still_and_fps(
                         i,
                         message.b as i32,
                         message.c as i32,
                         message.d as i32,
                         still,
-                        message.seq & msg::START_FLAG_RAW_STILL != 0,
-                        message.seq & msg::START_FLAG_FIXED_FPS != 0,
+                        raw,
+                        fixed,
                     ),
                     None => Err(libc::ENODEV),
                 };
+                logical_active = logical && rc.is_ok();
                 send_state(channel, &core, rc.err().unwrap_or(0));
             }
             Some(Kind::Stop) => {
+                logical_active = false;
                 core.stop();
                 send_state(channel, &core, 0);
             }
@@ -271,12 +415,33 @@ pub fn main() -> i32 {
                 if let Some(ctrl) = crate::msg::CameraControl::from_msg(&message) {
                     if let Err(e) = core.set_control(ctrl) {
                         cam_log!("control {:?}: {}", ctrl, strerror(e));
+                        if logical_active && matches!(ctrl, crate::msg::CameraControl::ZoomRatio(_)) {
+                            // A host send confirms enqueue only. Stop the logical lane if the HAL
+                            // cannot apply its global crop; the guest must not keep displaying
+                            // a new FoV on the old zoom. A full socket must not hide revocation.
+                            logical_active = false;
+                            core.stop();
+                            if !send_state(channel, &core, e) {
+                                break;
+                            }
+                        }
                     }
                 }
             }
             Some(Kind::Still) => {
+                let photo24 = core.logical_photo_running() && core.still_size() == Some((5712, 4284));
                 if let Err(e) = core.request_still(message.b as i32, message.c) {
                     cam_log!("still tag {} bias {}mEV: {}", message.c, message.b as i32, strerror(e));
+                    if photo24 && terminal_photo24_still_error(e) {
+                        // A terminal default-24 shutter failure belongs to the failed session.
+                        // Never replay it at 12MP; the peer may negotiate a fresh
+                        // geometry only after the strict HAL stop has completed.
+                        logical_active = false;
+                        core.stop();
+                        if !send_state(channel, &core, e) {
+                            break;
+                        }
+                    }
                 }
             }
             _ => {}

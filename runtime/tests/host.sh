@@ -24,6 +24,7 @@ esac
 # The NDK for every part (runtime/ndk-cc, the build scripts, the tests that probe the NDK's headers): CI sets ANDROID_NDK_ROOT
 export NDK=${NDK:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/28.2.13676358}}}
 if [ "$mode" = all ] || [ "$mode" = unit ]; then
+  sh xnuhost/tests/camera-v2.sh
   sh tests/return-chord.sh
   sh tests/pdn.sh
   # Keep the 55 C battery return covered by GitHub CI as well as the standalone suite.

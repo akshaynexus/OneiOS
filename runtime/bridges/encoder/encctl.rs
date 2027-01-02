@@ -367,7 +367,7 @@ fn caps() -> i32 {
                 }
             };
             found += 1;
-            let (tw, th) = c.coded_size(84, 84);
+            let (tw, th) = c.coded_size(84, 84).unwrap_or((84, 84));
             println!(
                 "encctl: caps {name}: {}{}, widths {}-{}, heights {}-{}, alignment {}x{}; an 84x84 tile is coded {tw}x{th}",
                 c.name.to_string_lossy(),

@@ -34,11 +34,19 @@ pub const CAM_TAG_LENS_FACING: u32 = 0x80005;
 pub const CAM_TAG_LENS_APERTURES: u32 = 0x90000;
 pub const CAM_TAG_FOCAL_LENGTHS: u32 = 0x90002;
 pub const CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE: u32 = 0x90005;
+/// ANDROID_REQUEST_PIPELINE_MAX_DEPTH, one nonzero byte (number of pipeline stages).
+pub const CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH: u32 = 0xc000a;
 pub const CAM_TAG_CAPABILITIES: u32 = 0xc000c;
 pub const CAM_TAG_AVAILABLE_REQUEST_KEYS: u32 = 0xc000d;
+/// ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, int32[] (AOSP HIDL v3.3).
+pub const CAM_TAG_AVAILABLE_SESSION_KEYS: u32 = 0xc0010;
 pub const CAM_TAG_STREAM_CONFIGURATIONS: u32 = 0xd000a;
 pub const CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS: u32 = 0xd000b;
 pub const CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION: u32 = 0xd0014;
+/// ANDROID_SCALER_AVAILABLE_STREAM_USE_CASES, int64[] (camera metadata v3.8).
+pub const CAM_TAG_AVAILABLE_STREAM_USE_CASES: u32 = 0xd001a;
+pub const STREAM_USE_CASE_DEFAULT: i64 = 0;
+pub const STREAM_USE_CASE_VIDEO_RECORD: i64 = 3;
 pub const CAM_TAG_SENSOR_PIXEL_MODE: u32 = 0xe0020;
 pub const CAM_TAG_SENSOR_ORIENTATION: u32 = 0xe000e;
 pub const CAM_TAG_ACTIVE_ARRAY_SIZE: u32 = 0xf0000;
@@ -69,6 +77,8 @@ pub const CAPABILITY_MANUAL_SENSOR: u8 = 1;
 pub const BUFFER_MANAGEMENT_HIDL_3_5: u8 = 0;
 /// HAL_PIXEL_FORMAT_YCbCr_420_888 (AIMAGE_FORMAT_YUV_420_888)
 pub const FORMAT_YUV_420_888: i32 = 0x23;
+/// Standard opaque IMPLEMENTATION_DEFINED output, diagnostic only.
+pub const FORMAT_IMPLEMENTATION_DEFINED: i32 = 0x22;
 
 pub const CAM_MAX_SIZES: usize = 96;
 pub const CAM_MAX_LIST: usize = 32;
@@ -128,6 +138,11 @@ impl Entry<'_> {
 
 /// The entry of `tag`: (entry's offset, its values' offset, count, type).
 fn locate(buffer: &[u8], tag: u32) -> Result<(usize, usize, u32, u8), MetaError> {
+    locate_entry(buffer, tag, false)
+}
+
+/// Some policy-bearing characteristics require an unambiguous unique tag.
+fn locate_entry(buffer: &[u8], tag: u32, unique: bool) -> Result<(usize, usize, u32, u8), MetaError> {
     if buffer.len() < 48 {
         return Err(MetaError::Invalid);
     }
@@ -144,10 +159,14 @@ fn locate(buffer: &[u8], tag: u32) -> Result<(usize, usize, u32, u8), MetaError>
     {
         return Err(MetaError::Invalid);
     }
+    let mut found = None;
     for i in 0..entries {
         let at = entries_start + i * 16;
         if ne::u32(buffer, at) != tag {
             continue;
+        }
+        if found.is_some() {
+            return Err(MetaError::Invalid);
         }
         let n = ne::u32(buffer, at + 4);
         let ty = buffer[at + 12];
@@ -163,9 +182,13 @@ fn locate(buffer: &[u8], tag: u32) -> Result<(usize, usize, u32, u8), MetaError>
             }
             values = data_start + offset as usize;
         }
-        return Ok((at, values, n, ty));
+        let entry = (at, values, n, ty);
+        if !unique {
+            return Ok(entry);
+        }
+        found = Some(entry);
     }
-    Err(MetaError::NotFound)
+    found.ok_or(MetaError::NotFound)
 }
 
 fn value_bytes(count: u32, ty: u8) -> usize {
@@ -175,6 +198,12 @@ fn value_bytes(count: u32, ty: u8) -> usize {
 /// The entry of `tag` (`cam_meta_find`).
 pub fn find(buffer: &[u8], tag: u32) -> Result<Entry<'_>, MetaError> {
     let (_, values, count, ty) = locate(buffer, tag)?;
+    Ok(Entry { data: &buffer[values..values + value_bytes(count, ty)], count, ty })
+}
+/// Report a unique standard result value rather than ambiguous/malformed metadata.
+#[cfg(target_os = "android")]
+pub(crate) fn find_unique(buffer: &[u8], tag: u32) -> Result<Entry<'_>, MetaError> {
+    let (_, values, count, ty) = locate_entry(buffer, tag, true)?;
     Ok(Entry { data: &buffer[values..values + value_bytes(count, ty)], count, ty })
 }
 
@@ -217,6 +246,9 @@ pub fn torch_strength_level(level_milli: u32, max_level: i32) -> i32 {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CameraModes {
     pub capabilities: Vec<u8>,
+    /// Static pipeline depth is a conservative bound for the managed live request window,
+    /// not a promise of concurrent captures or output-buffer capacity.
+    pub pipeline_max_depth: Option<u8>,
     pub request_keys: Vec<i32>,
     pub ae: Vec<u8>,
     pub awb: Vec<u8>,
@@ -237,6 +269,15 @@ pub struct CameraModes {
     pub maximum_outputs: Vec<(i32, i32, i32)>,
     /// YUV output modes with a known positive Android minimum frame duration in nanoseconds.
     pub video_modes: Vec<(i32, i32, i64)>,
+    /// Exact, unambiguous normal YUV duration per public video size (including rows beyond the
+    /// generic inventory's log-size limit). For logical recording only; not measured cadence.
+    pub logical_yuv_min_ns: [Option<i64>; crate::proto::FIXED_VIDEO_SIZES.len()],
+    /// Exact normal PRIVATE durations; unlike diagnostic minima, contradictory rows fail closed.
+    pub logical_private_min_ns: [Option<i64>; crate::proto::FIXED_VIDEO_SIZES.len()],
+    pub session_keys: Vec<i32>,
+    pub stream_use_cases: Vec<i64>,
+    /// Normal IMPLEMENTATION_DEFINED 3840x2160 positive duration, only for diagnostics.
+    pub private_uhd_min_ns: Option<i64>,
 }
 
 impl CameraModes {
@@ -261,6 +302,21 @@ impl CameraModes {
         };
         Self {
             capabilities: bytes(CAM_TAG_CAPABILITIES),
+            pipeline_max_depth: meta
+                .unique_entry(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH)
+                .filter(|e| e.ty == CAM_META_BYTE && e.count == 1)
+                .and_then(|e| e.data.first().copied())
+                .filter(|&v| v != 0),
+            session_keys: meta
+                .entry(CAM_TAG_AVAILABLE_SESSION_KEYS)
+                .and_then(|e| e.of(CAM_META_INT32, 1))
+                .map(|e| (0..e.count as usize).map(|i| e.i32_at(i)).collect())
+                .unwrap_or_default(),
+            stream_use_cases: meta
+                .entry(CAM_TAG_AVAILABLE_STREAM_USE_CASES)
+                .and_then(|e| e.of(CAM_META_INT64, 1))
+                .map(|e| (0..e.count as usize).map(|i| e.i64_at(i)).collect())
+                .unwrap_or_default(),
             request_keys: meta
                 .entry(CAM_TAG_AVAILABLE_REQUEST_KEYS)
                 .and_then(|e| e.of(CAM_META_INT32, 1))
@@ -284,8 +340,26 @@ impl CameraModes {
                 .and_then(|e| e.of(CAM_META_INT32, 2))
                 .map(|e| (e.i32_at(0), e.i32_at(1)))
                 .filter(|&(w, h)| w > 0 && h > 0),
+            private_uhd_min_ns: meta
+                .entry(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS)
+                .and_then(|e| e.of(CAM_META_INT64, 4))
+                .and_then(|e| {
+                    (0..e.count as usize / 4)
+                        .filter_map(|row| {
+                            let i = row * 4;
+                            let ns = e.i64_at(i + 3);
+                            (e.i64_at(i) == i64::from(FORMAT_IMPLEMENTATION_DEFINED)
+                                && e.i64_at(i + 1) == 3840
+                                && e.i64_at(i + 2) == 2160
+                                && ns > 0)
+                                .then_some(ns)
+                        })
+                        .min()
+                }),
             outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS),
             maximum_outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION),
+            logical_yuv_min_ns: Self::logical_durations(meta, FORMAT_YUV_420_888),
+            logical_private_min_ns: Self::logical_durations(meta, FORMAT_IMPLEMENTATION_DEFINED),
             video_modes: meta
                 .entry(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS)
                 .and_then(|e| e.of(CAM_META_INT64, 0))
@@ -312,6 +386,35 @@ impl CameraModes {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    fn logical_durations(
+        meta: &(impl Characteristics + ?Sized),
+        format: i32,
+    ) -> [Option<i64>; crate::proto::FIXED_VIDEO_SIZES.len()] {
+        let mut result = [None; crate::proto::FIXED_VIDEO_SIZES.len()];
+        let Some(e) = meta
+            .entry(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS)
+            .and_then(|e| e.of(CAM_META_INT64, 4))
+            .filter(|e| e.count % 4 == 0)
+        else {
+            return result;
+        };
+        for i in (0..e.count as usize).step_by(4) {
+            if e.i64_at(i) != i64::from(format) {
+                continue;
+            }
+            let size = (e.i64_at(i + 1), e.i64_at(i + 2));
+            if let Some(index) =
+                crate::proto::FIXED_VIDEO_SIZES.iter().position(|&(w, h)| (i64::from(w), i64::from(h)) == size)
+            {
+                let ns = e.i64_at(i + 3);
+                // A malformed or contradictory row poisons only its exact tuple; do not erase the
+                // disagreement by taking min(), skipping zero, or truncating the table.
+                result[index] = Some(if ns > 0 && result[index].is_none_or(|old| old == ns) { ns } else { 0 });
+            }
+        }
+        result.map(|x| x.filter(|ns| *ns > 0))
     }
 
     pub fn has_request_key(&self, tag: u32) -> Option<bool> {
@@ -422,11 +525,22 @@ fn short(text: &str) -> String {
 /// entry of a tag, if there is one.
 pub trait Characteristics {
     fn entry(&self, tag: u32) -> Option<Entry<'_>>;
+
+    /// Return only an independently verified unique tag. The opaque NDK lookup cannot
+    /// establish that, and the HAL-only managed request policy is not enabled there.
+    fn unique_entry(&self, _tag: u32) -> Option<Entry<'_>> {
+        None
+    }
 }
 
 impl Characteristics for [u8] {
     fn entry(&self, tag: u32) -> Option<Entry<'_>> {
         find(self, tag).ok()
+    }
+
+    fn unique_entry(&self, tag: u32) -> Option<Entry<'_>> {
+        let (_, values, count, ty) = locate_entry(self, tag, true).ok()?;
+        Some(Entry { data: &self[values..values + value_bytes(count, ty)], count, ty })
     }
 }
 
@@ -637,8 +751,69 @@ impl CamInfo {
         ))
     }
 
+    /// Opt-in profile extension, not a claim that a vendor's laser/ranging is controllable.
+    /// Unknown Android keys stay unknown. AF, lens-position control and exposure
+    /// control are distinct; a minimum focus distance alone proves none of them.
+    pub(crate) fn control_caps_json(&self) -> String {
+        let fixed_lens = self.min_focus_distance == Some(0.0);
+        let af = if fixed_lens {
+            Some(false)
+        } else if self.af_modes.is_empty() {
+            None
+        } else {
+            Some(self.af_modes.iter().any(|m| (1..=4).contains(m)))
+        };
+        let manual_focus = if fixed_lens
+            || self.manual_focus_supported == Some(false)
+            || (!self.af_modes.is_empty() && !self.af_modes.contains(&0))
+        {
+            Some(false)
+        } else if self.manual_focus_supported == Some(true)
+            && self.min_focus_distance.is_some_and(|d| d.is_finite() && d > 0.)
+            && self.af_modes.contains(&0)
+        {
+            Some(true)
+        } else {
+            None
+        };
+        let manual_exposure_keys = self
+            .modes
+            .has_request_key(crate::backend_hal::TAG_SENSOR_SENSITIVITY)
+            .zip(self.modes.has_request_key(crate::backend_hal::TAG_SENSOR_EXPOSURE_TIME))
+            .map_or_else(|| self.modes.capabilities.contains(&CAPABILITY_MANUAL_SENSOR), |(iso, time)| iso && time);
+        let manual_exposure = if self.manual_exposure_supported == Some(false)
+            || (!self.modes.ae.is_empty() && !self.modes.ae.contains(&0))
+        {
+            Some(false)
+        } else if self.manual_exposure_supported == Some(true)
+            && manual_exposure_keys
+            && self.modes.ae.contains(&0)
+            && self.iso_range.is_some()
+            && self.exposure_time_range.is_some()
+        {
+            Some(true)
+        } else {
+            None
+        };
+        let fields = [("autoFocus", af), ("manualFocus", manual_focus), ("manualExposure", manual_exposure)];
+        let pairs = fields
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|supported| format!(r#""{k}":{supported}"#)))
+            .collect::<Vec<_>>();
+        format!("{{{}}}", pairs.join(","))
+    }
+
+    pub(crate) fn inventory_with_control_caps(&self, enabled: bool) -> Option<String> {
+        let mut row = self.inventory_line()?;
+        if enabled {
+            row.push_str(" controlCaps=");
+            row.push_str(&self.control_caps_json());
+        }
+        Some(row)
+    }
+
     /// The S24 Ultra's rear lenses are 13, 24, 67 and 111 mm equivalent. The limits sit between them.
-    fn natural_role(&self) -> Role {
+    pub(crate) fn natural_role(&self) -> Role {
         match self.facing {
             OC_FACING_FRONT => return Role::Front,
             OC_FACING_BACK => {}
@@ -657,6 +832,19 @@ impl CamInfo {
     /// largest with the same shape that is not larger, else the largest that fits the transport.
     pub fn pick_size(&self, width: i32, height: i32) -> Option<(i32, i32)> {
         self.pick_size_within(width, height, OC_MAX_WIDTH as i32, OC_MAX_HEIGHT as i32)
+    }
+
+    /// Normal processed Photo uses only reported, CPU-readable YUV sizes. Without both native
+    /// 4:3 outputs and a normal preview rate we cannot offer this group for Photo.
+    pub(crate) fn logical_photo_geometry(&self) -> Option<crate::msg::PhotoGeometry> {
+        let sizes = self.sizes.iter().map(|&(w, h)| (w as u32, h as u32));
+        let (lo, hi) = self.pick_fps(30)?;
+        (lo > 0 && lo <= hi && hi == 30).then_some(())?;
+        Some((
+            sizes.clone().filter(|p| crate::msg::photo_preview(*p)).min()?,
+            // Prefer the stock 12 MP geometry if reported; otherwise keep the largest native 4:3 still.
+            sizes.filter(|s| crate::msg::photo_still(*s)).max_by_key(|&s| (s == (4000, 3000), s))?,
+        ))
     }
 
     /// Picks the best dedicated YUV still capture size up to [`CAM_STILL_MAX_WIDTH`] x [`CAM_STILL_MAX_HEIGHT`]
@@ -773,9 +961,77 @@ impl CamInfo {
         self.fps.iter().copied().reduce(|best, range| if cost(&range) < cost(&best) { range } else { best })
     }
 
+    /// Diagnostics only. A PRIVATE row is not a CPU-readable YUV mode and
+    /// cannot authorize either an inventory mode or a fixed capture request.
+    pub(crate) fn uhd60_config_diagnostic(&self) -> String {
+        let m = &self.modes;
+        let yuv_min_ns = m.video_modes.iter().filter(|&&(w, h, _)| (w, h) == (3840, 2160)).map(|&(_, _, ns)| ns).min();
+        format!("oneios-camera-uhd60-diagnostic role={} id={:?} parent={:?} normal_private_uhd={} private_min_ns={:?} normal_yuv_uhd={} yuv_min_ns={:?} fixed_60={} fps_session_key={} video_record_usecase={} advertised_usecases={:?}",
+            self.role.name(), self.id, self.parent,
+            m.outputs.contains(&(FORMAT_IMPLEMENTATION_DEFINED,3840,2160)),
+            m.private_uhd_min_ns,
+            m.outputs.contains(&(FORMAT_YUV_420_888,3840,2160)),
+            yuv_min_ns,
+            self.pick_fixed_fps(60).is_some(),
+            m.session_keys.contains(&(CAM_TAG_AE_TARGET_FPS_RANGE as i32)),
+            m.stream_use_cases.contains(&STREAM_USE_CASE_VIDEO_RECORD),
+            m.stream_use_cases)
+    }
+
     /// A fixed rate explicitly advertised by the HAL; variable ranges do not promise exact cadence.
     pub(crate) fn pick_fixed_fps(&self, fps: i32) -> Option<(i32, i32)> {
         self.fps.iter().copied().find(|&(lo, hi)| lo == fps && hi == fps)
+    }
+
+    /// Can this *normal*, single YUV output be requested at these exact settings?
+    /// Firmware preparation separately vets measured or minimum-duration evidence. For 120,
+    /// do not consume vendor high-speed-only entries or combine UHD and FPS maxima.
+    pub(crate) fn normal_fixed_request(&self, w: i32, h: i32, fps: i32) -> bool {
+        w > 0
+            && h > 0
+            && fps > 0
+            && w <= crate::proto::CAM_HELPER_PREVIEW_MAX_WIDTH as i32
+            && h <= crate::proto::CAM_HELPER_PREVIEW_MAX_HEIGHT as i32
+            && w % 2 == 0
+            && h % 2 == 0
+            && self.sizes.contains(&(w, h))
+            && self.modes.has_request_key(CAM_TAG_AE_TARGET_FPS_RANGE) != Some(false)
+            && self.pick_fixed_fps(fps).is_some()
+            && (fps < 120
+                || (fps == 120
+                    && self.modes.video_modes.iter().any(|&(mw, mh, ns)| {
+                        (mw, mh) == (w, h) && ns > 0 && ns <= 1_000_000_000u64.div_ceil(fps as u64) as i64
+                    })))
+    }
+
+    /// Production unbound parent, one normal CPU-readable YUV output. This only permits an
+    /// exact configure/start attempt. Physical-member identity and delivery are observed in results.
+    /// UHD60/120 must be qualified on the actual logical capture path before they can be published;
+    /// neither a global AE range nor a physical-recording probe qualifies that path.
+    pub(crate) fn logical_fixed_video_request(&self, w: i32, h: i32, fps: i32) -> bool {
+        let Some(i) = crate::proto::FIXED_VIDEO_SIZES.iter().position(|&(mw, mh)| (mw as i32, mh as i32) == (w, h))
+        else {
+            return false;
+        };
+        matches!(fps, 24 | 30 | 60)
+            && (w, h, fps) != (3840, 2160, 60)
+            && self.normal_fixed_request(w, h, fps)
+            && self.modes.has_request_key(CAM_TAG_AE_TARGET_FPS_RANGE) == Some(true)
+            && self.modes.outputs.contains(&(FORMAT_YUV_420_888, w, h))
+            && self.modes.logical_yuv_min_ns[i]
+                .is_some_and(|ns| ns > 0 && ns <= 1_000_000_000u64.div_ceil(fps as u64) as i64)
+    }
+
+    pub(crate) fn fixed_video_map(&self) -> u64 {
+        let mut bits = 0;
+        for (w, h) in crate::proto::FIXED_VIDEO_SIZES {
+            for fps in crate::proto::FIXED_VIDEO_RATES {
+                if self.normal_fixed_request(w as i32, h as i32, fps as i32) {
+                    bits |= crate::proto::fixed_video_mode_bit(self.role as u32, w, h, fps).unwrap_or(0);
+                }
+            }
+        }
+        bits
     }
 
     /// What the guest is told of the camera (`cam_info_to_wire`).
@@ -928,6 +1184,35 @@ pub(crate) mod tests {
         let e = find(&m, CAM_TAG_PIXEL_ARRAY_SIZE).unwrap();
         assert!(e.count == 2 && e.i32_at(0) == 16320 && e.i32_at(1) == 12240);
         assert_eq!(find(&m, 0x12345).unwrap_err(), MetaError::NotFound);
+    }
+
+    #[test]
+    fn managed_pipeline_depth_requires_one_nonzero_byte() {
+        let check = |meta: Vec<u8>, expected| {
+            let mut info = CamInfo::default();
+            info.read(&meta[..]);
+            assert_eq!(info.modes.pipeline_max_depth, expected);
+        };
+        check(Builder::new().finish(), None);
+        check(Builder::new().bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[0]).finish(), None);
+        check(Builder::new().bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8]).finish(), Some(8));
+        check(Builder::new().bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[255]).finish(), Some(255));
+        check(Builder::new().bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8, 9]).finish(), None);
+        check(Builder::new().i32s(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8]).finish(), None);
+        check(
+            Builder::new()
+                .bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8])
+                .bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[7])
+                .finish(),
+            None,
+        );
+        check(
+            Builder::new()
+                .bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8])
+                .bytes(CAM_TAG_REQUEST_PIPELINE_MAX_DEPTH, &[8])
+                .finish(),
+            None,
+        );
     }
 
     #[test]
@@ -1184,6 +1469,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn logical_video_uses_every_normal_yuv_duration_and_never_private_or_high_speed_rows() {
+        let build = |durations: &[i64]| {
+            let m = Builder::new()
+                .i32s(CAM_TAG_AVAILABLE_REQUEST_KEYS, &[CAM_TAG_AE_TARGET_FPS_RANGE as i32])
+                .i32s(CAM_TAG_STREAM_CONFIGURATIONS, &[35, 1920, 1080, 0, 35, 3840, 2160, 0, 34, 1280, 720, 0])
+                .i32s(CAM_TAG_AE_AVAILABLE_FPS_RANGES, &[24, 24, 30, 30, 60, 60, 120, 120])
+                .i64s(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, durations)
+                .finish();
+            let mut c = CamInfo::named("test", "");
+            c.read(&m[..]);
+            c
+        };
+        let mut rows = vec![35, 1920, 1080, 16_666_667, 35, 3840, 2160, 16_666_667, 34, 1280, 720, 16_666_667];
+        let c = build(&rows);
+        assert!(c.logical_fixed_video_request(1920, 1080, 60));
+        assert!(c.logical_fixed_video_request(3840, 2160, 24));
+        assert!(!c.logical_fixed_video_request(1280, 720, 30)); // PRIVATE never grants normal YUV.
+        assert!(!c.logical_fixed_video_request(3840, 2160, 60)); // Fast metadata is not delivery proof.
+        assert!(!c.logical_fixed_video_request(1920, 1080, 120));
+        // A contradiction beyond the log inventory cap still disqualifies HD while UHD is intact.
+        for n in 0..CAM_MAX_SIZES as i64 {
+            rows.extend([35, 32 + 2 * n, 32, 12_345_678]);
+        }
+        let hd = [35, 1920, 1080, 16_666_667];
+        rows.extend(hd);
+        assert!(build(&rows).logical_fixed_video_request(1920, 1080, 60)); // Identical duplicate OK.
+        for bad in [0, -1, 33_333_333] {
+            let mut conflict = rows.clone();
+            conflict.extend([35, 1920, 1080, bad]);
+            conflict.extend(hd);
+            let c = build(&conflict);
+            assert!(!c.logical_fixed_video_request(1920, 1080, 30));
+            assert!(c.logical_fixed_video_request(3840, 2160, 30));
+        }
+        rows.push(35);
+        assert!(!build(&rows).logical_fixed_video_request(3840, 2160, 24)); // Partial row.
+    }
+
+    #[test]
     fn helper_inventory_log_splits_large_metadata_without_truncation() {
         let mut c = CamInfo::named("rear-camera", "");
         c.role = Role::Wide;
@@ -1201,6 +1525,108 @@ pub(crate) mod tests {
             log_lines.last().unwrap(),
             r#"oneios-camera-fps-range-v1 role=wide id_hex=726561722d63616d657261 {"min":60,"max":60}"#
         );
+    }
+
+    #[test]
+    fn control_metadata_is_optional_and_does_not_invent_focus_controls() {
+        let mut c = CamInfo::named("10", "");
+        c.role = Role::Wide;
+        c.facing = OC_FACING_BACK;
+        c.min_focus_distance = Some(8.0);
+        assert_eq!(c.inventory_with_control_caps(false), c.inventory_line());
+        assert!(c.inventory_with_control_caps(true).unwrap().ends_with(" controlCaps={}"));
+        c.af_modes = vec![0, 4];
+        c.manual_focus_supported = Some(false);
+        assert_eq!(c.control_caps_json(), r#"{"autoFocus":true,"manualFocus":false}"#);
+        c.manual_focus_supported = Some(true);
+        c.manual_exposure_supported = Some(true);
+        c.modes.request_keys = vec![
+            crate::backend_hal::TAG_SENSOR_SENSITIVITY as i32,
+            crate::backend_hal::TAG_SENSOR_EXPOSURE_TIME as i32,
+        ];
+        c.modes.ae = vec![0, 1];
+        c.iso_range = Some((50, 6400));
+        c.exposure_time_range = Some((5000, 20_000_000));
+        assert_eq!(c.control_caps_json(), r#"{"autoFocus":true,"manualFocus":true,"manualExposure":true}"#);
+        c.min_focus_distance = Some(0.0);
+        c.modes.ae = vec![1];
+        assert_eq!(c.control_caps_json(), r#"{"autoFocus":false,"manualFocus":false,"manualExposure":false}"#);
+    }
+
+    #[test]
+    fn fvm1_is_per_role_and_requires_normal_yuv_120_evidence() {
+        use crate::proto::{fixed_video_mode_bit as bit, Role, OC_ROLE_TELE3, OC_ROLE_TELE5};
+        let mut c = CamInfo::named("physical 42", "parent 7");
+        c.role = Role::Tele5;
+        c.sizes = vec![(1280, 720), (3840, 2160)];
+        c.fps = vec![(24, 120), (30, 30)];
+        c.modes.video_modes = vec![(1280, 720, 8_333_334), (3840, 2160, 33_333_333)];
+        assert!(!c.normal_fixed_request(1280, 720, 120)); // variable range is not fixed
+        c.fps.push((120, 120));
+        assert!(c.normal_fixed_request(1280, 720, 120));
+        assert!(!c.normal_fixed_request(3840, 2160, 120)); // 4K and 120 on same lens != 4K120
+        assert!(!c.normal_fixed_request(1920, 1080, 30));
+        let map = c.fixed_video_map();
+        assert_ne!(map & bit(OC_ROLE_TELE5, 1280, 720, 120).unwrap(), 0);
+        assert_eq!(map & bit(OC_ROLE_TELE3, 1280, 720, 120).unwrap(), 0);
+        assert_eq!(map & bit(OC_ROLE_TELE5, 3840, 2160, 120).unwrap(), 0);
+        assert_eq!(bit(OC_ROLE_TELE5, 640, 480, 30), None);
+    }
+
+    #[test]
+    fn reads_standard_recording_configuration_hints_only_when_typed() {
+        let meta = Builder::new()
+            .i32s(CAM_TAG_AVAILABLE_SESSION_KEYS, &[CAM_TAG_AE_TARGET_FPS_RANGE as i32])
+            .i64s(CAM_TAG_AVAILABLE_STREAM_USE_CASES, &[STREAM_USE_CASE_DEFAULT, STREAM_USE_CASE_VIDEO_RECORD])
+            .finish();
+        let mut c = CamInfo::default();
+        c.read(&meta[..]);
+        assert_eq!(c.modes.session_keys, [CAM_TAG_AE_TARGET_FPS_RANGE as i32]);
+        assert_eq!(c.modes.stream_use_cases, [STREAM_USE_CASE_DEFAULT, STREAM_USE_CASE_VIDEO_RECORD]);
+        c.read(
+            Builder::new()
+                .i64s(CAM_TAG_AVAILABLE_SESSION_KEYS, &[CAM_TAG_AE_TARGET_FPS_RANGE as i64])
+                .i32s(CAM_TAG_AVAILABLE_STREAM_USE_CASES, &[STREAM_USE_CASE_VIDEO_RECORD as i32])
+                .finish()
+                .as_slice(),
+        );
+        assert!(c.modes.session_keys.is_empty() && c.modes.stream_use_cases.is_empty());
+    }
+
+    #[test]
+    fn private_uhd_diagnostics_do_not_promote_opaque_stream() {
+        let meta = Builder::new()
+            .i32s(CAM_TAG_STREAM_CONFIGURATIONS, &[FORMAT_IMPLEMENTATION_DEFINED, 3840, 2160, 0])
+            .i64s(
+                CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+                &[
+                    i64::from(FORMAT_IMPLEMENTATION_DEFINED),
+                    3840,
+                    2160,
+                    16_666_667,
+                    i64::from(FORMAT_IMPLEMENTATION_DEFINED),
+                    1920,
+                    1080,
+                    8_333_334,
+                    i64::from(FORMAT_IMPLEMENTATION_DEFINED),
+                    3840,
+                    2160,
+                    0,
+                ],
+            )
+            .finish();
+        let mut c = CamInfo::default();
+        c.read(&meta[..]);
+        c.fps = vec![(60, 60)];
+        assert_eq!(c.modes.private_uhd_min_ns, Some(16_666_667));
+        // The valid FHD row is retained; contradictory UHD metadata is
+        // a diagnostic only and cannot qualify a new PRIVATE mode.
+        assert_eq!(c.modes.logical_private_min_ns, [None, Some(8_333_334), None]);
+        assert!(c.modes.video_modes.is_empty());
+        assert!(!c.normal_fixed_request(3840, 2160, 60));
+        let diag = c.uhd60_config_diagnostic();
+        assert!(diag.contains("normal_private_uhd=true private_min_ns=Some(16666667) normal_yuv_uhd=false"));
+        assert!(diag.contains("fps_session_key=false video_record_usecase=false"));
     }
 
     #[test]

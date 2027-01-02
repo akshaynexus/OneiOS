@@ -21,6 +21,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+/// Optional direct packed producer path. Unsupported sinks must not invoke the producer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedWrite {
+    Unsupported,
+    Committed,
+}
+
+/// The producer synchronously fills the exact packed NV12 slice and returns this
+/// frame's correlated control/member feedback. Failure must never publish pixels.
+pub type PackedProducer<'a> = dyn FnMut(&mut [u8]) -> Result<u32, i32> + 'a;
+/// Packed frames with optional exact applied zoom, atomically committed with their feedback.
+pub type PackedZoomProducer<'a> = dyn FnMut(&mut [u8]) -> Result<(u32, u32), i32> + 'a;
+
 /// Where a back end's pictures go: the core's stream.
 pub trait FrameSink: Send + Sync {
     /// One picture of the stream and the sensor's time for it (a back end's thread).
@@ -28,8 +41,45 @@ pub trait FrameSink: Send + Sync {
     fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, _feedback: u32) {
         self.frame(picture, timestamp_ns);
     }
+    fn frame_with_zoom(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32, _zoom_milli: u32) {
+        self.frame_with_feedback(picture, timestamp_ns, feedback);
+    }
+    /// Allow a backend which already produces packed NV12 to write the next ring
+    /// slot directly. Only the normal fixed-video Core sink implements this; test/diagnostic
+    /// sinks keep their staging-buffer path.
+    fn write_packed_nv12(
+        &self,
+        _size: (usize, usize),
+        _timestamp_ns: u64,
+        _produce: &mut PackedProducer<'_>,
+    ) -> Result<PackedWrite, i32> {
+        Ok(PackedWrite::Unsupported)
+    }
+    fn write_packed_nv12_with_zoom(
+        &self,
+        size: (usize, usize),
+        timestamp_ns: u64,
+        produce: &mut PackedZoomProducer<'_>,
+    ) -> Result<PackedWrite, i32> {
+        self.write_packed_nv12(size, timestamp_ns, &mut |pixels| produce(pixels).map(|(feedback, _)| feedback))
+    }
     /// One full-resolution still capture picture from the dedicated still output stream, tagged with `tag`.
     fn still(&self, _picture: &Yuv<'_>, _timestamp_ns: u64, _bias_milli: i32, _tag: u32) {}
+    /// Actual member from this capture result, zero on an ordinary physical session.
+    fn still_with_member(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias: i32, tag: u32, _member: u32) {
+        self.still(picture, timestamp_ns, bias, tag);
+    }
+    fn still_with_zoom(
+        &self,
+        picture: &Yuv<'_>,
+        timestamp_ns: u64,
+        bias: i32,
+        tag: u32,
+        member: u32,
+        _zoom_milli: u32,
+    ) {
+        self.still_with_member(picture, timestamp_ns, bias, tag, member);
+    }
     /// A calibrated native Bayer still, separate from the processed preview.
     #[allow(clippy::too_many_arguments)]
     fn raw_still(
@@ -48,6 +98,68 @@ pub trait FrameSink: Send + Sync {
     fn error(&self, errno: i32);
 }
 
+/// One provider-owned unbound parent and its calibrated members. The parent carries the
+/// exact recording tuple. A physical member need not advertise that tuple as a *bound* stream.
+#[derive(Clone)]
+pub struct LogicalVideoGroup {
+    pub parent: CamInfo,
+    pub members: Vec<(String, Role)>,
+    /// Global UI ratio (1000=1×), not a claim about the active sensor. Applies before first request.
+    pub initial_zoom_milli: u32,
+    /// Experimental PRIVATE + YUV preview route, returned only by an explicitly enabled backend.
+    /// Indicates exact session eligibility, not proof that any member sustained the chosen cadence.
+    pub private_video: bool,
+}
+
+impl LogicalVideoGroup {
+    pub(crate) fn supports_exact_mode(&self, w: i32, h: i32, fps: i32) -> bool {
+        if self.private_video {
+            crate::backend_hal::private_video::SplitMode::new(w, h, fps)
+                .is_some_and(|mode| mode.advertised(&self.parent))
+        } else {
+            self.parent.logical_fixed_video_request(w, h, fps)
+        }
+    }
+
+    pub(crate) fn initial_zoom(&self) -> Option<f32> {
+        let zoom = self.initial_zoom_milli as f32 / 1000.;
+        let (min, max) = self.parent.zoom_range?;
+        ((600..=5000).contains(&self.initial_zoom_milli)
+            && min.is_finite()
+            && max.is_finite()
+            && min > 0.
+            && (min..=max).contains(&zoom))
+        .then_some(zoom)
+    }
+
+    pub(crate) fn valid_mask(&self) -> Option<u8> {
+        if self.parent.role != Role::Wide
+            || !self.parent.logical
+            || self.parent.facing != OC_FACING_BACK
+            || self.parent.id.is_empty()
+            || !self.parent.parent.is_empty()
+            || self.members.len() != 4
+        {
+            return None;
+        }
+        let mut bits = 0;
+        for (i, (id, r)) in self.members.iter().enumerate() {
+            if !matches!(r, Role::Wide | Role::Ultrawide | Role::Tele3 | Role::Tele5)
+                || id.is_empty()
+                || id.len() >= 128
+                || id.contains('\0')
+                || *id == self.parent.id
+                || self.members[..i].iter().any(|(old, _)| old == id)
+                || bits & (1 << *r as u8) != 0
+            {
+                return None;
+            }
+            bits |= 1 << *r as u8;
+        }
+        Some(bits)
+    }
+}
+
 /// A way to the cameras (`cam_backend`).
 pub trait Backend: Send {
     fn name(&self) -> &'static str;
@@ -61,6 +173,28 @@ pub trait Backend: Send {
             Some(err) => Err(err),
         }
     }
+    /// Returns an independently verified logical route, never a physical device substituted by role.
+    fn logical_video_group(&self, _listed: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
+        None
+    }
+    /// A separately qualified native preview + processed still on the same parent, never inferred from Video.
+    fn logical_photo_group(&self, _listed: &CamInfo) -> Option<LogicalVideoGroup> {
+        None
+    }
+    /// Explicit S26 Ultra capacity and individually queried high-resolution photo pairs.
+    fn highres_photo_capacity(&self) -> bool {
+        false
+    }
+    fn highres_photo_group(&self, _listed: &CamInfo, _size: (u32, u32)) -> Option<LogicalVideoGroup> {
+        None
+    }
+    /// Experimental LGV2-only logical route. Default deny: no global format map or CPU-YUV
+    /// recording predicate is sufficient to authorize opening a PRIVATE session.
+    fn private_logical_video_group(&self, _listed: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
+        None
+    }
+    /// Selects the explicitly requested logical lane for this call to start only.
+    fn arm_logical_group(&mut self, _group: Option<LogicalVideoGroup>) {}
     /// Opens `camera` and streams `width` x `height` at `fps_lo`-`fps_hi` into `sink`.
     /// A failed start must leave no active capture. EOPNOTSUPP means the stream
     /// configuration was refused and one smaller, same-lens mode can be tried.
@@ -75,6 +209,8 @@ pub trait Backend: Send {
     ) -> Result<(), i32>;
     /// Closes the camera; returns when no frame callback runs any more.
     fn stop(&mut self);
+    /// Exact recording/probe contract for the next start. Best-effort preview leaves this off.
+    fn set_fixed_video(&mut self, _enabled: bool) {}
     /// Requests an optional second YUV still output stream (`None` = preview-only) for the next `start`.
     fn set_still(&mut self, _size: Option<(i32, i32)>) {}
     fn set_raw_still(&mut self, _enabled: bool) {}
@@ -123,6 +259,7 @@ pub struct FallbackBackend {
     use_secondary: bool,
     secondary_opened: bool,
     secondary_cameras: Vec<CamInfo>,
+    fixed_video: bool,
 }
 
 impl FallbackBackend {
@@ -142,6 +279,7 @@ impl FallbackBackend {
             use_secondary: false,
             secondary_opened: false,
             secondary_cameras: Vec::new(),
+            fixed_video: false,
         }
     }
 
@@ -155,7 +293,7 @@ impl FallbackBackend {
             .find(|c| {
                 c.facing == camera.facing
                     && c.role == camera.role
-                    && (!matches!(camera.role, Role::None | Role::Other)
+                    && ((!self.fixed_video && !matches!(camera.role, Role::None | Role::Other))
                         || (c.id == camera.id && c.parent == camera.parent))
             })
             .cloned()
@@ -247,6 +385,50 @@ impl Backend for FallbackBackend {
         Ok(listed.clone())
     }
 
+    fn logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        if self.use_secondary {
+            self.secondary.logical_video_group(listed, w, h, fps)
+        } else {
+            self.primary.logical_video_group(listed, w, h, fps)
+        }
+    }
+
+    fn logical_photo_group(&self, listed: &CamInfo) -> Option<LogicalVideoGroup> {
+        if self.use_secondary {
+            self.secondary.logical_photo_group(listed)
+        } else {
+            self.primary.logical_photo_group(listed)
+        }
+    }
+
+    fn highres_photo_capacity(&self) -> bool {
+        self.primary.highres_photo_capacity() || self.secondary.highres_photo_capacity()
+    }
+
+    fn highres_photo_group(&self, listed: &CamInfo, size: (u32, u32)) -> Option<LogicalVideoGroup> {
+        if self.use_secondary {
+            self.secondary.highres_photo_group(listed, size)
+        } else {
+            self.primary.highres_photo_group(listed, size)
+        }
+    }
+
+    fn private_logical_video_group(&self, listed: &CamInfo, w: i32, h: i32, fps: i32) -> Option<LogicalVideoGroup> {
+        if self.use_secondary {
+            self.secondary.private_logical_video_group(listed, w, h, fps)
+        } else {
+            self.primary.private_logical_video_group(listed, w, h, fps)
+        }
+    }
+
+    fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
+        if self.use_secondary {
+            self.secondary.arm_logical_group(group);
+        } else {
+            self.primary.arm_logical_group(group);
+        }
+    }
+
     fn start(
         &mut self,
         camera: &CamInfo,
@@ -271,6 +453,12 @@ impl Backend for FallbackBackend {
         } else {
             self.primary.stop();
         }
+    }
+
+    fn set_fixed_video(&mut self, enabled: bool) {
+        self.fixed_video = enabled;
+        self.primary.set_fixed_video(enabled);
+        self.secondary.set_fixed_video(enabled);
     }
 
     fn set_still(&mut self, size: Option<(i32, i32)>) {
@@ -443,11 +631,44 @@ struct StreamState {
     sequence: u64,
     /// of the newest still frame; goes on over a stop and start
     still_sequence: u64,
+    fixed_geometry: Option<(usize, usize)>,
+    highres_still: Option<(usize, usize)>,
+    video_rejected: u64,
     /// since the start
     frames: u64,
     /// sensor time of the first and the newest frame
     first_ns: u64,
     last_ns: u64,
+}
+
+impl StreamState {
+    fn preview_header(&self, (w, h): (usize, usize), bytes: usize, timestamp_ns: u64, sequence: u64) -> OcFrame {
+        OcFrame {
+            magic: OC_FRAME_MAGIC,
+            sequence,
+            timestamp_ns,
+            width: w as u32,
+            height: h as u32,
+            stride: w as u32,
+            format: OC_FMT_NV12,
+            bytes: bytes as u32,
+            role: self.role as u32,
+            orientation: self.orientation,
+            fps: self.fps,
+            ..Default::default()
+        }
+    }
+
+    fn preview_committed(&mut self, frame: &OcFrame) -> bool {
+        self.sequence = frame.sequence;
+        self.frames += 1;
+        let first = self.frames == 1;
+        if first {
+            self.first_ns = frame.timestamp_ns;
+        }
+        self.last_ns = frame.timestamp_ns;
+        first
+    }
 }
 
 struct Stream {
@@ -462,6 +683,23 @@ impl Stream {
     fn lock(&self) -> MutexGuard<'_, StreamState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn note_preview(&self, frame: &OcFrame, first: bool) {
+        if first && self.backend != "test" {
+            cam_log!(
+                "{}: first frame {}x{} (seq {}, ts={})",
+                self.backend,
+                frame.width,
+                frame.height,
+                frame.sequence,
+                frame.timestamp_ns
+            );
+            let _ = io::Write::flush(&mut io::stderr());
+        }
+        if let Some(note) = &self.on_frame {
+            note(frame.sequence);
+        }
+    }
 }
 
 impl FrameSink for Stream {
@@ -470,56 +708,109 @@ impl FrameSink for Stream {
     }
 
     fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32) {
-        let (sequence, first, w, h) = {
+        self.frame_with_zoom(picture, timestamp_ns, feedback, 0)
+    }
+
+    fn frame_with_zoom(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32, zoom_milli: u32) {
+        let (frame, first) = {
             let mut s = self.lock();
             let (w, h) = (picture.width, picture.height);
+            if s.running
+                && s.fixed_geometry.is_some_and(|wh| wh != (w, h) || timestamp_ns == 0 || timestamp_ns <= s.last_ns)
+            {
+                s.video_rejected += 1;
+                return;
+            }
             if !s.running || w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
                 return;
             }
-            let bytes = w * h * 3 / 2;
+            let Some(bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(3)).map(|n| n / 2) else {
+                return;
+            };
             if bytes > s.ring.slot_bytes() as usize {
                 return;
             }
             let slot = s.ring.begin();
             yuv_to_nv12(picture, s.ring.picture(slot), w);
             s.sequence += 1;
-            let frame = OcFrame {
-                magic: OC_FRAME_MAGIC,
-                sequence: s.sequence,
-                timestamp_ns,
-                width: w as u32,
-                height: h as u32,
-                stride: w as u32,
-                format: OC_FMT_NV12,
-                bytes: bytes as u32,
-                role: s.role as u32,
-                orientation: s.orientation,
-                fps: s.fps,
-                reserved: [0, feedback],
-                ..Default::default()
-            };
-            s.ring.commit(slot, &frame);
-            s.frames += 1;
-            let first = s.frames == 1;
-            if first {
-                s.first_ns = timestamp_ns;
-            }
-            s.last_ns = timestamp_ns;
-            (s.sequence, first, w, h)
+            let mut frame = s.preview_header((w, h), bytes, timestamp_ns, s.sequence);
+            frame.reserved[1] = feedback;
+            s.ring.commit_with_zoom(slot, &frame, zoom_milli);
+            (frame, s.preview_committed(&frame))
         };
-        if first && self.backend != "test" {
-            cam_log!("{}: first frame {w}x{h} (seq {sequence}, ts={timestamp_ns})", self.backend);
-            let _ = io::Write::flush(&mut io::stderr());
-        }
-        if let Some(note) = &self.on_frame {
-            note(sequence);
-        }
+        self.note_preview(&frame, first);
+    }
+
+    fn write_packed_nv12(
+        &self,
+        size: (usize, usize),
+        timestamp_ns: u64,
+        produce: &mut PackedProducer<'_>,
+    ) -> Result<PackedWrite, i32> {
+        self.write_packed_nv12_with_zoom(size, timestamp_ns, &mut |pixels| {
+            produce(pixels).map(|feedback| (feedback, 0))
+        })
+    }
+    fn write_packed_nv12_with_zoom(
+        &self,
+        (w, h): (usize, usize),
+        timestamp_ns: u64,
+        produce: &mut PackedZoomProducer<'_>,
+    ) -> Result<PackedWrite, i32> {
+        let (frame, first) = {
+            let mut s = self.lock();
+            if !s.running {
+                return Err(libc::ECANCELED);
+            }
+            if s.fixed_geometry != Some((w, h)) || timestamp_ns == 0 || timestamp_ns <= s.last_ns {
+                s.video_rejected += 1;
+                return Err(libc::EPROTO);
+            }
+            if w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
+                return Err(libc::EINVAL);
+            }
+            let bytes = w.checked_mul(h).and_then(|n| n.checked_mul(3)).map(|n| n / 2).ok_or(libc::EOVERFLOW)?;
+            if bytes > s.ring.slot_bytes() as usize {
+                return Err(libc::EMSGSIZE);
+            }
+            let sequence = s.sequence.checked_add(1).ok_or(libc::EOVERFLOW)?;
+            let mut frame = s.preview_header((w, h), bytes, timestamp_ns, sequence);
+            // Hold the Core stream mutex through the synchronous producer, so neither
+            // stop/restart nor another writer can publish into this reservation.
+            let mut reservation = s.ring.reserve_preview();
+            let (feedback, zoom_milli) = produce(&mut reservation.pixels()[..bytes])?;
+            frame.reserved[1] = feedback;
+            reservation.commit(&frame, zoom_milli);
+            (frame, s.preview_committed(&frame))
+        };
+        self.note_preview(&frame, first);
+        Ok(PackedWrite::Committed)
     }
 
     fn still(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32) {
-        self.publish_still((picture.width, picture.height), timestamp_ns, bias_milli, tag, OC_FMT_NV12, |dst| {
-            yuv_to_nv12(picture, dst, picture.width)
-        });
+        self.still_with_member(picture, timestamp_ns, bias_milli, tag, 0);
+    }
+    fn still_with_member(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32, member: u32) {
+        self.still_with_zoom(picture, timestamp_ns, bias_milli, tag, member, 0)
+    }
+
+    fn still_with_zoom(
+        &self,
+        picture: &Yuv<'_>,
+        timestamp_ns: u64,
+        bias_milli: i32,
+        tag: u32,
+        member: u32,
+        zoom_milli: u32,
+    ) {
+        self.publish_still(
+            (picture.width, picture.height),
+            timestamp_ns,
+            bias_milli,
+            tag,
+            (OC_FMT_NV12, member, zoom_milli),
+            |dst| yuv_to_nv12(picture, dst, picture.width),
+        );
     }
 
     fn raw_still(
@@ -542,7 +833,7 @@ impl FrameSink for Stream {
         {
             return;
         }
-        self.publish_still((width, height), timestamp_ns, bias_milli, tag, OC_FMT_RAW16, |dst| {
+        self.publish_still((width, height), timestamp_ns, bias_milli, tag, (OC_FMT_RAW16, 0, 0), |dst| {
             let (header, raw) = dst.split_at_mut(OC_RAW_HEADER_BYTES);
             header.copy_from_slice(metadata);
             let row = width * 2;
@@ -575,7 +866,7 @@ impl Stream {
         timestamp_ns: u64,
         bias_milli: i32,
         tag: u32,
-        format: u32,
+        (format, member, zoom_milli): (u32, u32, u32),
         write: impl FnOnce(&mut [u8]),
     ) {
         let (sequence, w, h) = {
@@ -585,8 +876,16 @@ impl Stream {
                 || h == 0
                 || w & 1 != 0
                 || h & 1 != 0
-                || w > CAM_STILL_MAX_WIDTH as usize
-                || h > CAM_STILL_MAX_HEIGHT as usize
+                || match s.highres_still {
+                    Some(size) => {
+                        size != (w, h)
+                            || format != OC_FMT_NV12
+                            || !crate::msg::highres_photo_frame_allowed((w as u32, h as u32), member, zoom_milli, true)
+                            || timestamp_ns == 0
+                            || tag == 0
+                    }
+                    None => w > CAM_STILL_MAX_WIDTH as usize || h > CAM_STILL_MAX_HEIGHT as usize,
+                }
             {
                 return;
             }
@@ -609,14 +908,14 @@ impl Stream {
                 stride: if raw { w as u32 * 2 } else { w as u32 },
                 format,
                 bytes: bytes as u32,
-                role: s.role as u32,
+                role: if member == 0 { s.role as u32 } else { member },
                 orientation: s.orientation,
                 fps: s.fps,
                 ..Default::default()
             };
             frame.set_still_tag(tag);
             frame.set_exposure_bias_milli(bias_milli);
-            s.ring.commit_still(slot, &frame);
+            s.ring.commit_still_with_zoom(slot, &frame, zoom_milli);
             (s.still_sequence, w, h)
         };
         if self.backend != "test" {
@@ -639,6 +938,7 @@ pub struct Core {
     stream: Arc<Stream>,
     cameras: Vec<CamInfo>,
     running: bool,
+    logical_active: bool,
     camera: Option<CamInfo>,
     width: i32,
     height: i32,
@@ -672,11 +972,16 @@ impl Core {
         on_frame: Option<FrameNote>,
         on_error: Option<ErrorNote>,
     ) -> Result<Core, i32> {
+        let still_bytes = if backend.highres_photo_capacity() {
+            crate::msg::HIGHRES_PHOTO_MAX_BYTES
+        } else {
+            OC_RAW_STILL_BYTES_MAX as u32
+        };
         let ring = RingWriter::create_with_still_bytes(
             CAM_RING_SLOTS,
             CAM_RING_STILL_SLOTS,
             CAM_HELPER_PREVIEW_BYTES_MAX,
-            OC_RAW_STILL_BYTES_MAX as u32,
+            still_bytes,
         )
         .map_err(|e| errno_of(&e))?;
         let state = StreamState {
@@ -687,6 +992,9 @@ impl Core {
             fps: 0,
             sequence: 0,
             still_sequence: 0,
+            fixed_geometry: None,
+            highres_still: None,
+            video_rejected: 0,
             frames: 0,
             first_ns: 0,
             last_ns: 0,
@@ -703,6 +1011,7 @@ impl Core {
             stream,
             cameras: Vec::new(),
             running: false,
+            logical_active: false,
             camera: None,
             width: 0,
             height: 0,
@@ -797,19 +1106,214 @@ impl Core {
         raw: bool,
         require_fixed_fps: bool,
     ) -> Result<(), i32> {
+        self.start_capture(index, width, height, fps, still, raw, require_fixed_fps, false)
+    }
+
+    fn negotiated_logical_group(
+        &self,
+        index: usize,
+        w: i32,
+        h: i32,
+        fps: i32,
+        private: bool,
+    ) -> Option<LogicalVideoGroup> {
+        let listed = self.cameras.get(index)?;
+        // The listed Wide is an identity anchor, not a requirement that each physical member
+        // advertises this tuple as an independently bound output.
+        if listed.role != Role::Wide {
+            return None;
+        }
+        let group = if private {
+            self.backend.private_logical_video_group(listed, w, h, fps)
+        } else {
+            self.backend.logical_video_group(listed, w, h, fps)
+        }?;
+        group.valid_mask()?;
+        (group.private_video == private && group.supports_exact_mode(w, h, fps)).then_some(group)
+    }
+
+    fn photo_group(&self, index: usize) -> Option<LogicalVideoGroup> {
+        let listed = self.cameras.get(index)?;
+        (listed.role == Role::Wide).then_some(())?;
+        let group = self.backend.logical_photo_group(listed)?;
+        group.valid_mask()?;
+        (!group.private_video).then_some(group)
+    }
+    pub(crate) fn logical_photo_geometry(&self, index: usize) -> Option<crate::msg::PhotoGeometry> {
+        self.photo_group(index)?.parent.logical_photo_geometry()
+    }
+    pub(crate) fn highres_photo_modes(&self, index: usize) -> u32 {
+        let Some(listed) = self.cameras.get(index).filter(|c| c.role == Role::Wide) else { return 0 };
+        if self.stream.lock().ring.still_slot_bytes() < crate::msg::HIGHRES_PHOTO_MAX_BYTES {
+            return 0;
+        }
+        crate::msg::HIGHRES_PHOTO_SIZES.iter().enumerate().fold(0, |mask, (i, &size)| {
+            if self.backend.highres_photo_group(listed, size).is_some() {
+                mask | (1 << i)
+            } else {
+                mask
+            }
+        })
+    }
+
+    pub(crate) fn start_logical_photo_at(
+        &mut self,
+        index: usize,
+        pair: crate::msg::PhotoGeometry,
+        fps: u32,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        if fps != 30 {
+            return Err(libc::ENOTSUP);
+        }
+        let ((w, h), (sw, sh)) = pair;
+        let group = if crate::msg::highres_photo_size_bit((sw, sh)).is_some() {
+            if !crate::msg::highres_photo_zoom_allowed((sw, sh), zoom_milli)
+                || (w, h) != crate::msg::HIGHRES_PHOTO_PREVIEW
+                || self.stream.lock().ring.still_slot_bytes() < crate::msg::HIGHRES_PHOTO_MAX_BYTES
+            {
+                return Err(libc::ENOTSUP);
+            }
+            let listed = self.cameras.get(index).filter(|c| c.role == Role::Wide).ok_or(libc::ENOTSUP)?;
+            self.backend
+                .highres_photo_group(listed, (sw, sh))
+                .filter(|g| !g.private_video && g.valid_mask().is_some())
+                .ok_or(libc::ENOTSUP)?
+        } else {
+            let group = self.photo_group(index).ok_or(libc::ENOTSUP)?;
+            if group.parent.logical_photo_geometry() != Some(pair) {
+                return Err(libc::ENOTSUP);
+            }
+            group
+        };
+        self.start_group(group, w as i32, h as i32, 30, Some((sw as i32, sh as i32)), zoom_milli)
+    }
+
+    /// Original YUV-only logical route.
+    pub fn logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
+        self.negotiated_logical_group(index, w, h, fps, false).map_or(0, |_| crate::msg::LOGICAL_VIDEO_REAR_ROLES)
+    }
+
+    /// Explicit LPV1 eligible PRIVATE logical mode. This is permission to try, not measured cadence.
+    pub fn private_logical_video_roles(&self, index: usize, w: i32, h: i32, fps: i32) -> u8 {
+        self.negotiated_logical_group(index, w, h, fps, true).map_or(0, |_| crate::msg::LOGICAL_VIDEO_REAR_ROLES)
+    }
+
+    /// An explicit capability-negotiated recording request. Do not call the physical
+    /// fallback inside this operation: success is specifically an unbound parent stream.
+    pub fn start_logical_video(&mut self, index: usize, w: i32, h: i32, fps: i32) -> Result<(), i32> {
+        self.start_logical_video_internal(index, w, h, fps, 1000, false)
+    }
+
+    pub fn start_logical_video_at(
+        &mut self,
+        index: usize,
+        w: i32,
+        h: i32,
+        fps: i32,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        self.start_logical_video_internal(index, w, h, fps, zoom_milli, false)
+    }
+
+    pub fn start_private_logical_video_at(
+        &mut self,
+        index: usize,
+        w: i32,
+        h: i32,
+        fps: i32,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        self.start_logical_video_internal(index, w, h, fps, zoom_milli, true)
+    }
+
+    fn start_logical_video_internal(
+        &mut self,
+        index: usize,
+        w: i32,
+        h: i32,
+        fps: i32,
+        zoom_milli: u32,
+        private: bool,
+    ) -> Result<(), i32> {
+        let group = self.negotiated_logical_group(index, w, h, fps, private).ok_or(libc::ENOTSUP)?;
+        self.start_group(group, w, h, fps, None, zoom_milli)
+    }
+
+    fn start_group(
+        &mut self,
+        mut group: LogicalVideoGroup,
+        w: i32,
+        h: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        zoom_milli: u32,
+    ) -> Result<(), i32> {
+        group.initial_zoom_milli = zoom_milli;
+        // Reject before stopping an existing stream. Do not clamp, select a bound lens, or submit
+        // a transient Wide (1×) request before the requested framing is applied.
+        let zoom = group.initial_zoom().ok_or(libc::ERANGE)?;
         if self.running {
             self.stop();
         }
+        let video = still.is_none();
+        self.backend.set_fixed_video(video);
+        self.backend.set_raw_still(false);
+        let parent = group.parent.clone();
+        let private_video = group.private_video;
+        self.backend.arm_logical_group(Some(group));
+        let result = self.open_camera(parent, w, h, fps, still, video, video, private_video, !video);
+        self.backend.arm_logical_group(None);
+        if result.is_ok() {
+            self.logical_active = true;
+            self.controls.zoom_ratio = Some(zoom);
+        }
+        result
+    }
+
+    pub fn start_fixed_video(&mut self, index: usize, width: i32, height: i32, fps: i32) -> Result<(), i32> {
+        self.start_capture(index, width, height, fps, None, false, true, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_capture(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        raw: bool,
+        require_fixed_fps: bool,
+        exact_video: bool,
+    ) -> Result<(), i32> {
+        if self.running {
+            self.stop();
+        }
+        self.backend.set_fixed_video(exact_video);
         self.backend.set_raw_still(raw && still.is_some());
         let fps = if fps == 0 { 30 } else { fps };
         let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
-        if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps) {
+        if let Err(err) =
+            self.open_camera(camera, width, height, fps, still, require_fixed_fps, exact_video, false, false)
+        {
             let alternate = self.backend.select_for_start(&self.cameras[index], Some(err))?;
-            return self.open_camera(alternate, width, height, fps, still, require_fixed_fps);
+            return self.open_camera(
+                alternate,
+                width,
+                height,
+                fps,
+                still,
+                require_fixed_fps,
+                exact_video,
+                false,
+                false,
+            );
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_camera(
         &mut self,
         camera: CamInfo,
@@ -818,6 +1322,9 @@ impl Core {
         fps: i32,
         still: Option<(i32, i32)>,
         require_fixed_fps: bool,
+        exact_video: bool,
+        private_video: bool,
+        logical_photo: bool,
     ) -> Result<(), i32> {
         (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
         let (max_width, max_height) = if width > OC_MAX_WIDTH as i32 || height > OC_MAX_HEIGHT as i32 {
@@ -827,8 +1334,24 @@ impl Core {
         };
         let mode = (width, height);
         let exact_high_resolution = width > OC_MAX_WIDTH as i32;
-        let picked = if exact_high_resolution {
-            camera.sizes.contains(&mode).then_some(mode)
+        // This exact PRIVATE geometry is not necessarily in the CPU YUV size list.
+        // Only the armed, explicitly admitted grouped lane may bypass that list.
+        if private_video
+            && (!exact_video
+                || still.is_some()
+                || !require_fixed_fps
+                || !crate::backend_hal::private_video::SplitMode::new(width, height, fps)
+                    .is_some_and(|mode| mode.advertised(&camera)))
+        {
+            return Err(libc::ENOTSUP);
+        }
+        if exact_video && !private_video && !camera.normal_fixed_request(width, height, fps) {
+            cam_log!("camera {} does not offer exact normal YUV {width}x{height} at [{fps},{fps}]", camera.id);
+            return Err(libc::ENOTSUP);
+        }
+        let exact_size = exact_video || exact_high_resolution || logical_photo;
+        let picked = if exact_size {
+            (private_video || camera.sizes.contains(&mode)).then_some(mode)
         } else {
             camera.pick_size_within(width, height, max_width as i32, max_height as i32)
         };
@@ -836,7 +1359,13 @@ impl Core {
             cam_log!("camera {} does not advertise requested picture size {}x{}", camera.id, width, height);
             return Err(libc::ENOTSUP);
         };
-        let still_picked = still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh));
+        let highres_still = logical_photo
+            && still.is_some_and(|(w, h)| crate::msg::highres_photo_size_bit((w as u32, h as u32)).is_some());
+        let still_picked =
+            if highres_still { still } else { still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh)) };
+        if logical_photo && (still.is_none() || still != still_picked) {
+            return Err(libc::ENOTSUP);
+        }
         self.backend.set_still(still_picked);
         let (lo, hi) = if require_fixed_fps {
             let Some(range) = camera.pick_fixed_fps(fps) else {
@@ -849,6 +1378,9 @@ impl Core {
         {
             let mut s = self.stream.lock();
             (s.role, s.orientation, s.fps) = (camera.role, camera.orientation as u32, hi as u32);
+            s.fixed_geometry = (exact_video || logical_photo).then_some((w as usize, h as usize));
+            s.highres_still = if highres_still { still_picked.map(|(w, h)| (w as usize, h as usize)) } else { None };
+            s.video_rejected = 0;
             (s.frames, s.first_ns, s.last_ns) = (0, 0, 0);
             s.running = true;
         }
@@ -858,7 +1390,7 @@ impl Core {
         let attempt = self.backend.start(&camera, w, h, lo, hi, Arc::clone(&sink));
         let (attempt, w, h) = match (
             attempt,
-            if attempt == Err(libc::EOPNOTSUPP) && !exact_high_resolution { camera.fallback_size(w, h) } else { None },
+            if attempt == Err(libc::EOPNOTSUPP) && !exact_size { camera.fallback_size(w, h) } else { None },
         ) {
             (Err(libc::EOPNOTSUPP), Some((smaller_w, smaller_h))) => {
                 cam_log!(
@@ -873,6 +1405,10 @@ impl Core {
             self.stream.lock().running = false;
             self.running = false;
             return Err(e);
+        }
+        if logical_photo && self.backend.still_size() != still {
+            self.stop();
+            return Err(libc::ENOTSUP);
         }
         (self.width, self.height, self.fps) = (w, h, hi);
         if let Some((sw, sh)) = self.backend.still_size() {
@@ -904,11 +1440,19 @@ impl Core {
 
     /// Closes the camera (`cam_core_stop`); harmless when none runs.
     pub fn stop(&mut self) {
+        self.logical_active = false;
         if !self.running {
             return;
         }
         self.backend.stop(); // returns when no frame callback runs any more
-        self.stream.lock().running = false;
+        {
+            let mut s = self.stream.lock();
+            s.running = false;
+            if s.fixed_geometry.is_some() {
+                cam_log!("camera: fixed {} published={} rejected_geometry_or_sensor_time={} first_sensor_ns={} last_sensor_ns={}",
+                    s.role.name(),s.frames,s.video_rejected,s.first_ns,s.last_ns);
+            }
+        }
         self.running = false;
         self.controls = ControlState::default();
     }
@@ -956,12 +1500,27 @@ impl Core {
 
     /// Applies a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash).
     pub fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        if self.logical_active {
+            // Unlike best-effort legacy controls, a grouped logical request was checked exactly
+            // by the backend. Never remember a failed logical zoom which Reset could resurrect.
+            self.backend.set_control(control)?;
+            let zoom = self.controls.zoom_ratio;
+            self.controls.apply(control);
+            if matches!(control, CameraControl::Reset) {
+                self.controls.zoom_ratio = zoom;
+            }
+            return Ok(());
+        }
         self.controls.apply(control);
         self.backend.set_control(control)
     }
 
     pub fn controls(&self) -> ControlState {
         self.controls
+    }
+
+    pub(crate) fn logical_photo_running(&self) -> bool {
+        self.logical_active && self.still_size().is_some()
     }
 
     pub fn running(&self) -> bool {
@@ -1287,11 +1846,12 @@ mod tests {
 
     #[test]
     fn unsupported_preview_mode_retries_one_smaller_same_lens_mode() {
-        type Attempt = (String, i32, i32, i32, i32);
+        type Attempt = (String, i32, i32, i32, i32, bool);
         struct Refusing {
             attempts: Arc<Mutex<Vec<Attempt>>>,
             first: i32,
             second: Result<(), i32>,
+            fixed: bool,
         }
         impl Backend for Refusing {
             fn name(&self) -> &'static str {
@@ -1299,6 +1859,9 @@ mod tests {
             }
             fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
                 TestBackend::default().list(max)
+            }
+            fn set_fixed_video(&mut self, on: bool) {
+                self.fixed = on;
             }
             fn start(
                 &mut self,
@@ -1310,7 +1873,7 @@ mod tests {
                 _: Arc<dyn FrameSink>,
             ) -> Result<(), i32> {
                 let mut attempts = self.attempts.lock().unwrap();
-                attempts.push((c.id.clone(), w, h, lo, hi));
+                attempts.push((c.id.clone(), w, h, lo, hi, self.fixed));
                 if attempts.len() == 1 {
                     Err(self.first)
                 } else {
@@ -1327,18 +1890,181 @@ mod tests {
             (libc::EBUSY, Ok(()), false, Err(libc::EBUSY)),
         ] {
             let attempts = Arc::new(Mutex::new(Vec::new()));
-            let backend = Refusing { attempts: Arc::clone(&attempts), first, second };
+            let backend = Refusing { attempts: Arc::clone(&attempts), first, second, fixed: false };
             let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
             core.list().unwrap();
             assert_eq!(core.start(core.find("front").unwrap(), 1920, 1080, 30), expected);
-            let original = ("1".into(), 1920, 1080, 30, 30);
-            let fallback = ("1".into(), 1280, 720, 30, 30);
+            let original = ("1".into(), 1920, 1080, 30, 30, false);
+            let fallback = ("1".into(), 1280, 720, 30, 30, false);
             assert_eq!(
                 *attempts.lock().unwrap(),
                 if second_attempt { vec![original, fallback] } else { vec![original] }
             );
             assert_eq!(core.running(), expected.is_ok());
             assert_eq!((core.width(), core.height()), if expected.is_ok() { (1280, 720) } else { (0, 0) });
+        }
+
+        // Unlike preview, exact video must refuse an unsupported tuple without fallback.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let backend =
+            Refusing { attempts: Arc::clone(&calls), first: libc::EOPNOTSUPP, second: Err(libc::EIO), fixed: false };
+        let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
+        core.list().unwrap();
+        let index = core.find("wide").unwrap();
+        assert_eq!(core.start_fixed_video(index, 1440, 810, 30), Err(libc::ENOTSUP));
+        assert_eq!(core.start_fixed_video(index, 1920, 1080, 120), Err(libc::ENOTSUP));
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(core.start_fixed_video(index, 1920, 1080, 60), Err(libc::EOPNOTSUPP));
+        assert_eq!(*calls.lock().unwrap(), vec![(core.cameras()[index].id.clone(), 1920, 1080, 60, 60, true)]);
+        assert!(!core.running());
+    }
+
+    #[test]
+    fn legacy_fixed_ae_keeps_still_output_and_photo_geometry() {
+        let mut c = Core::new(Some("test"), None, None).unwrap();
+        c.list().unwrap();
+        let i = c.by_role(crate::proto::OC_ROLE_WIDE).unwrap();
+        c.start_with_raw_still_and_fps(i, 1440, 1080, 30, Some((4000, 3000)), false, true).unwrap();
+        assert_eq!((c.width(), c.height(), c.fps()), (1440, 1080, 30));
+        assert!(c.still_size().is_some());
+        assert_eq!(c.stream.lock().fixed_geometry, None);
+        c.stop();
+        assert_eq!(
+            c.start_with_raw_still_and_fps(i, 1440, 1080, 24, Some((4000, 3000)), false, true),
+            Err(libc::ENOTSUP)
+        );
+    }
+
+    #[test]
+    fn fixed_video_does_not_publish_mislabeled_size_or_invent_timestamps() {
+        let core = Core::new(Some("test"), None, None).unwrap();
+        let picture =
+            Yuv { y: &[0; 8], cb: &[128; 2], cr: &[128; 2], y_stride: 4, c_stride: 2, c_step: 1, width: 4, height: 2 };
+        {
+            let mut s = core.stream.lock();
+            s.running = true;
+            s.fixed_geometry = Some((4, 2));
+        }
+        core.stream.frame(&picture, 0);
+        core.stream.frame(&picture, 100);
+        core.stream.frame(&picture, 99);
+        core.stream.frame(&Yuv { width: 2, ..picture }, 200);
+        core.stream.frame(&picture, 300);
+        let s = core.stream.lock();
+        assert_eq!((s.frames, s.video_rejected, s.first_ns, s.last_ns), (2, 3, 100, 300));
+    }
+
+    #[test]
+    fn oversized_backend_frame_is_rejected_without_overflow() {
+        let core = Core::new(Some("test"), None, None).unwrap();
+        let picture = Yuv {
+            y: &[0; 8],
+            cb: &[128; 2],
+            cr: &[128; 2],
+            y_stride: 4,
+            c_stride: 2,
+            c_step: 1,
+            width: 1 << (usize::BITS - 1),
+            height: 2,
+        };
+        core.stream.lock().running = true;
+        core.stream.frame(&picture, 100);
+        assert_eq!(core.stream.lock().frames, 0);
+    }
+
+    #[test]
+    fn packed_sink_matches_staged_nv12_and_only_commits_successful_current_frames() {
+        for (w, h, fps, stamp, feedback, partial) in [
+            (4, 2, 30, 12, 0xc000, 3),
+            (1920, 1080, 60, 16_666_666, (Role::Wide as u32) << 12 | 0x123, 4096),
+            (3840, 2160, 30, 33_333_333, (Role::Wide as u32) << 12 | 0x123, 4096),
+        ] {
+            let notes = Arc::new(AtomicU64::new(0));
+            let observed = Arc::clone(&notes);
+            let ordinary = Core::new(Some("test"), None, None).unwrap();
+            let packed =
+                Core::new(Some("test"), Some(Box::new(move |seq| observed.store(seq, Ordering::Release))), None)
+                    .unwrap();
+            let sink = &packed.stream;
+            for core in [&ordinary, &packed] {
+                let mut s = core.stream.lock();
+                s.running = true;
+                s.fixed_geometry = Some((w, h));
+                s.orientation = 90;
+                s.role = Role::Wide;
+                s.fps = fps;
+            }
+            let mut expected = vec![0; w * h * 3 / 2];
+            if w == 4 {
+                expected.copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 17, 235, 18, 234]);
+            } else {
+                let (y, uv) = expected.split_at_mut(w * h);
+                for (i, b) in y.iter_mut().enumerate() {
+                    *b = ((i % 251) + 2) as u8;
+                }
+                for (i, px) in uv.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    px[0] = (13 + i % 67) as u8;
+                    px[1] = (232 - i % 53) as u8;
+                }
+            }
+            let (y, uv) = expected.split_at(w * h);
+            let picture = Yuv {
+                y,
+                cb: &uv[..uv.len() - 1],
+                cr: &uv[1..],
+                y_stride: w,
+                c_stride: w,
+                c_step: 2,
+                width: w,
+                height: h,
+            };
+            let legacy_reader = RingReader::attach(ordinary.ring_fd().unwrap()).unwrap();
+            let reader = RingReader::attach(packed.ring_fd().unwrap()).unwrap();
+            ordinary.stream.frame_with_zoom(&picture, stamp, feedback, 721);
+            for (size, pts) in [((w, h), 0), ((2, 2), 10)] {
+                assert_eq!(
+                    sink.write_packed_nv12(size, pts, &mut |_| panic!("invalid producer ran")),
+                    Err(libc::EPROTO)
+                );
+            }
+            assert_eq!(
+                sink.write_packed_nv12((w, h), stamp - 1, &mut |dst| {
+                    assert_eq!(dst.len(), expected.len());
+                    dst[..partial].fill(99);
+                    Err(libc::EIO)
+                }),
+                Err(libc::EIO)
+            );
+            assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (0, 0));
+            assert_eq!(
+                sink.write_packed_nv12_with_zoom((w, h), stamp, &mut |dst| {
+                    dst.copy_from_slice(&expected);
+                    Ok((feedback, 721))
+                }),
+                Ok(PackedWrite::Committed)
+            );
+            assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
+            let read = |ring: &RingReader, role| {
+                let (mut last, mut frame, mut out) = (0, OcFrame::default(), vec![0; expected.len()]);
+                assert_eq!(ring.read_next_for_role_with_zoom(&mut last, role, &mut frame, &mut out).unwrap(), 721);
+                assert_eq!(last, 1);
+                assert_eq!(out, expected);
+                frame
+            };
+            let frame = read(&reader, Some(Role::Wide as u32));
+            assert_eq!(frame, read(&legacy_reader, Some(Role::Wide as u32)));
+            assert_eq!(frame, read(&reader, None));
+            assert_eq!(
+                (frame.fps, frame.orientation, frame.timestamp_ns, frame.still_tag(), frame.reserved[1]),
+                (fps, 90, stamp, 0, feedback)
+            );
+            assert_eq!(sink.write_packed_nv12((w, h), stamp, &mut |_| panic!("duplicate PTS read")), Err(libc::EPROTO));
+            sink.lock().running = false;
+            assert_eq!(
+                sink.write_packed_nv12((w, h), stamp + 1, &mut |_| panic!("stopped read")),
+                Err(libc::ECANCELED)
+            );
+            assert_eq!((reader.newest(), notes.load(Ordering::Acquire)), (1, 1));
         }
     }
 
@@ -1464,6 +2190,293 @@ mod tests {
     }
 
     #[test]
+    fn logical_exact_start_and_live_zoom_stay_on_one_parent_or_fail_closed() {
+        #[derive(Default)]
+        struct Observer {
+            opens: Vec<String>,
+            zooms: Vec<f32>,
+            stops: usize,
+            reject: bool,
+            initial: Vec<(i32, i32, i32, i32, u32)>,
+            private_offered: bool,
+            private_started: bool,
+            still: Option<(i32, i32)>,
+            preview_only: bool,
+        }
+        struct GroupBackend(Arc<Mutex<Observer>>, Option<LogicalVideoGroup>);
+        impl Backend for GroupBackend {
+            fn name(&self) -> &'static str {
+                "fixture"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn logical_video_group(&self, camera: &CamInfo, _w: i32, _h: i32, _fps: i32) -> Option<LogicalVideoGroup> {
+                let mut parent = CamInfo { id: "logical-rear".into(), logical: true, ..camera.clone() };
+                // Not combined with any bound member: only the unbound parent describes this stream.
+                parent.fps.extend([(24, 24), (120, 120)]);
+                parent.modes.outputs = crate::proto::FIXED_VIDEO_SIZES
+                    .iter()
+                    .map(|&(w, h)| (crate::meta::FORMAT_YUV_420_888, w as i32, h as i32))
+                    .collect();
+                parent.modes.request_keys = vec![crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE as i32];
+                parent.modes.logical_yuv_min_ns = [Some(8_333_334), Some(16_666_667), Some(16_666_667)];
+                Some(LogicalVideoGroup {
+                    parent,
+                    initial_zoom_milli: 1000,
+                    private_video: false,
+                    members: vec![
+                        ("w".into(), Role::Wide),
+                        ("u".into(), Role::Ultrawide),
+                        ("t".into(), Role::Tele3),
+                        ("s".into(), Role::Tele5),
+                    ],
+                })
+            }
+            fn logical_photo_group(&self, camera: &CamInfo) -> Option<LogicalVideoGroup> {
+                let mut g = self.logical_video_group(camera, 0, 0, 0)?;
+                g.parent.sizes = vec![(1440, 1080), (1920, 1440), (4000, 3000), (4080, 3060)];
+                Some(g)
+            }
+            fn highres_photo_capacity(&self) -> bool {
+                true
+            }
+            fn highres_photo_group(&self, camera: &CamInfo, size: (u32, u32)) -> Option<LogicalVideoGroup> {
+                crate::msg::highres_photo_size_bit(size)?;
+                if camera.role != Role::Wide {
+                    return None;
+                }
+                self.logical_photo_group(camera)
+            }
+            fn set_still(&mut self, still: Option<(i32, i32)>) {
+                self.0.lock().unwrap().still = still;
+            }
+            fn still_size(&self) -> Option<(i32, i32)> {
+                let o = self.0.lock().unwrap();
+                (!o.preview_only).then_some(o.still).flatten()
+            }
+            fn private_logical_video_group(
+                &self,
+                camera: &CamInfo,
+                w: i32,
+                h: i32,
+                fps: i32,
+            ) -> Option<LogicalVideoGroup> {
+                if !self.0.lock().unwrap().private_offered {
+                    return None;
+                }
+                let mut group = self.logical_video_group(camera, w, h, fps)?;
+                group.private_video = true;
+                group.parent.sizes.retain(|&s| s != (3840, 2160));
+                group.parent.modes.outputs.retain(|&(_, w, h)| (w, h) != (3840, 2160));
+                group.parent.modes.outputs.push((crate::meta::FORMAT_IMPLEMENTATION_DEFINED, 3840, 2160));
+                group.parent.modes.logical_private_min_ns[2] = Some(33_333_333);
+                group.parent.modes.session_keys.push(crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE as i32);
+                Some(group)
+            }
+            fn arm_logical_group(&mut self, group: Option<LogicalVideoGroup>) {
+                self.1 = group;
+            }
+            fn start(
+                &mut self,
+                c: &CamInfo,
+                w: i32,
+                h: i32,
+                lo: i32,
+                hi: i32,
+                _sink: Arc<dyn FrameSink>,
+            ) -> Result<(), i32> {
+                assert_eq!(self.1.is_some(), c.id == "logical-rear");
+                let mut s = self.0.lock().unwrap();
+                if let Some(group) = &self.1 {
+                    s.initial.push((w, h, lo, hi, group.initial_zoom_milli));
+                    s.private_started = group.private_video;
+                }
+                s.opens.push(c.id.clone());
+                if s.reject && self.1.is_some() {
+                    Err(libc::EOPNOTSUPP)
+                } else {
+                    Ok(())
+                }
+            }
+            fn stop(&mut self) {
+                self.0.lock().unwrap().stops += 1;
+            }
+            fn set_control(&mut self, c: CameraControl) -> Result<(), i32> {
+                if let CameraControl::ZoomRatio(z) = c {
+                    if !(0.6..=100.0).contains(&z) {
+                        return Err(libc::ERANGE);
+                    }
+                    self.0.lock().unwrap().zooms.push(z);
+                }
+                Ok(())
+            }
+        }
+        let obs = Arc::new(Mutex::new(Observer::default()));
+        let backend = FallbackBackend::new(Box::new(GroupBackend(obs.clone(), None)), Box::new(TestBackend::default()));
+        let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
+        core.list().unwrap();
+        let wide = core.by_role(Role::Wide as u32).unwrap();
+        let front = core.by_role(Role::Front as u32).unwrap();
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            for fps in [24, 30, 60, 120] {
+                let supported = fps <= 60 && (w, h, fps) != (3840, 2160, 60);
+                assert_eq!(
+                    core.logical_video_roles(wide, w, h, fps),
+                    if supported { 0x3a } else { 0 },
+                    "{w}x{h}@{fps}"
+                );
+            }
+        }
+        assert_eq!(core.logical_video_roles(wide, 640, 480, 30), 0);
+        assert_eq!(core.logical_video_roles(wide, 1920, 1080, 25), 0);
+        assert_eq!(core.logical_video_roles(front, 3840, 2160, 30), 0);
+        core.start_logical_video(wide, 3840, 2160, 30).unwrap();
+        for z in [0.6, 1., 2.0, 3.0, 5.0, 2.7] {
+            core.set_control(CameraControl::ZoomRatio(z)).unwrap();
+        }
+        assert_eq!(core.start_logical_video(front, 3840, 2160, 30), Err(libc::ENOTSUP));
+        {
+            let s = obs.lock().unwrap();
+            assert_eq!(s.opens, ["logical-rear"]);
+            assert_eq!(s.initial, [(3840, 2160, 30, 30, 1000)]);
+            assert_eq!(s.zooms, [0.6, 1., 2., 3., 5., 2.7]);
+            assert_eq!(s.stops, 0);
+        }
+        core.stop();
+        obs.lock().unwrap().reject = true;
+        assert_eq!(core.start_logical_video(wide, 3840, 2160, 30), Err(libc::EOPNOTSUPP));
+        assert!(!core.running());
+        assert_eq!(obs.lock().unwrap().opens, ["logical-rear", "logical-rear"]);
+        // The caller explicitly requests the legacy physical fallback; no group was left armed.
+        core.start_fixed_video(wide, 3840, 2160, 30).unwrap();
+        assert_eq!(obs.lock().unwrap().opens.last().unwrap(), &core.cameras()[wide].id);
+        obs.lock().unwrap().reject = false;
+        for (w, h, fps, milli) in [(1280, 720, 24, 600), (1920, 1080, 60, 3000), (3840, 2160, 24, 5000)] {
+            core.start_logical_video_at(wide, w, h, fps, milli).unwrap();
+            assert_eq!(obs.lock().unwrap().initial.last(), Some(&(w, h, fps, fps, milli)));
+            assert_eq!(core.controls().zoom_ratio, Some(milli as f32 / 1000.));
+        }
+        let attempts = obs.lock().unwrap().initial.len();
+        for invalid in [0, 599, 5001, u32::MAX] {
+            assert_eq!(core.start_logical_video_at(wide, 1920, 1080, 60, invalid), Err(libc::ERANGE));
+        }
+        assert!(core.running());
+        assert_eq!(obs.lock().unwrap().initial.len(), attempts);
+        core.set_control(CameraControl::ZoomRatio(3.7)).unwrap();
+        core.set_control(CameraControl::AfTrigger(1)).unwrap();
+        assert_eq!(core.set_control(CameraControl::ZoomRatio(0.5)), Err(libc::ERANGE));
+        core.set_control(CameraControl::Reset).unwrap();
+        assert_eq!(core.controls(), ControlState { zoom_ratio: Some(3.7), ..ControlState::default() });
+        core.start_fixed_video(wide, 1920, 1080, 30).unwrap();
+        core.set_control(CameraControl::ZoomRatio(3.7)).unwrap();
+        core.set_control(CameraControl::Reset).unwrap();
+        assert_eq!(core.controls(), ControlState::default());
+        assert_eq!(core.start_private_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::ENOTSUP));
+        obs.lock().unwrap().private_offered = true;
+        assert_eq!(core.logical_video_roles(wide, 3840, 2160, 60), 0);
+        assert_eq!(core.private_logical_video_roles(wide, 3840, 2160, 60), 0x3a);
+        assert_eq!(core.private_logical_video_roles(wide, 3840, 2160, 24), 0x3a);
+        assert_eq!(core.private_logical_video_roles(wide, 3840, 2160, 120), 0);
+        assert_eq!(core.private_logical_video_roles(wide, 1920, 1080, 60), 0); // not advertised PRIVATE
+        assert_eq!(core.start_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::ENOTSUP));
+        core.start_logical_video_at(wide, 3840, 2160, 30, 3000).unwrap();
+        assert!(!obs.lock().unwrap().private_started);
+        core.start_private_logical_video_at(wide, 3840, 2160, 60, 5000).unwrap();
+        assert!(obs.lock().unwrap().private_started);
+        assert_eq!((core.width(), core.height(), core.fps()), (3840, 2160, 60));
+        core.start_private_logical_video_at(wide, 3840, 2160, 24, 1000).unwrap();
+        assert_eq!((core.width(), core.height(), core.fps()), (3840, 2160, 24));
+        assert!(obs.lock().unwrap().private_started);
+        obs.lock().unwrap().reject = true;
+        let attempts = obs.lock().unwrap().opens.len();
+        assert_eq!(core.start_private_logical_video_at(wide, 3840, 2160, 60, 1000), Err(libc::EOPNOTSUPP));
+        assert_eq!(obs.lock().unwrap().opens.len(), attempts + 1);
+        assert!(!core.running());
+        let geometry = ((1440, 1080), (4000, 3000));
+        assert_eq!(core.logical_photo_geometry(wide), Some(geometry));
+        assert_eq!(core.logical_photo_geometry(front), None);
+        assert_eq!(core.start_logical_photo_at(wide, (geometry.0, (4080, 3060)), 30, 1000), Err(libc::ENOTSUP));
+        assert_eq!(core.start_logical_photo_at(wide, geometry, 60, 1000), Err(libc::ENOTSUP));
+        let n = obs.lock().unwrap().opens.len();
+        assert_eq!(core.start_logical_photo_at(wide, geometry, 30, 3000), Err(libc::EOPNOTSUPP));
+        assert_eq!(obs.lock().unwrap().opens.len(), n + 1); // no lower-res or physical retry
+        obs.lock().unwrap().reject = false;
+        obs.lock().unwrap().preview_only = true;
+        assert_eq!(core.start_logical_photo_at(wide, geometry, 30, 3000), Err(libc::ENOTSUP));
+        assert!(!core.running());
+        obs.lock().unwrap().preview_only = false;
+        core.start_logical_photo_at(wide, geometry, 30, 3000).unwrap();
+        for z in [0.6, 1., 3., 5., 1.] {
+            core.set_control(CameraControl::ZoomRatio(z)).unwrap();
+        }
+        assert!(core.logical_photo_running());
+        assert_eq!(core.still_size(), Some((4000, 3000)));
+        assert_eq!(obs.lock().unwrap().opens[n..], ["logical-rear"; 3]);
+        assert_eq!(core.highres_photo_modes(wide), crate::msg::HIGHRES_PHOTO_MASK);
+        assert_eq!(core.highres_photo_modes(front), 0);
+        assert_eq!(core.stream.lock().ring.still_slot_bytes(), crate::msg::HIGHRES_PHOTO_MAX_BYTES);
+        for size in crate::msg::HIGHRES_PHOTO_SIZES {
+            let pair = (crate::msg::HIGHRES_PHOTO_PREVIEW, size);
+            let initial = if size == crate::msg::HIGHRES_PHOTO_SIZES[0] {
+                3000
+            } else {
+                assert_eq!(core.start_logical_photo_at(wide, pair, 30, 3000), Err(libc::ENOTSUP));
+                1000
+            };
+            assert_eq!(core.start_logical_photo_at(wide, pair, 30, 599), Err(libc::ENOTSUP));
+            assert_eq!(core.start_logical_photo_at(wide, pair, 30, 5001), Err(libc::ENOTSUP));
+            assert_eq!(core.start_logical_photo_at(wide, pair, 60, 1000), Err(libc::ENOTSUP));
+            assert_eq!(core.start_logical_photo_at(front, pair, 30, 1000), Err(libc::ENOTSUP));
+            core.start_logical_photo_at(wide, pair, 30, initial).unwrap();
+            assert_eq!(obs.lock().unwrap().initial.last().unwrap().4, initial);
+            assert_eq!(core.still_size(), Some((size.0 as i32, size.1 as i32)));
+            assert!(core.logical_photo_running());
+            let role = if size == crate::msg::HIGHRES_PHOTO_SIZES[0] { Role::Tele3 } else { Role::Wide };
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let y = vec![42; w * h];
+            let uv = vec![128; w * h / 2];
+            let picture = Yuv {
+                width: w,
+                height: h,
+                y_stride: w,
+                c_stride: w,
+                c_step: 2,
+                y: &y,
+                cb: &uv[..uv.len() - 1],
+                cr: &uv[1..],
+            };
+            let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
+            let mut last = reader.newest_still();
+            let wrong_role = if role == Role::Wide { Role::Tele3 } else { Role::Front };
+            core.stream.still_with_zoom(&picture, 123, 0, 7, wrong_role as u32, initial);
+            core.stream.still_with_zoom(&picture, 123, 0, 7, role as u32, 0);
+            if role == Role::Wide {
+                // A valid default Photo24 frame must never be accepted by a fresh source50 session.
+                let smaller = Yuv { width: 5712, height: 4284, ..picture };
+                core.stream.still_with_zoom(&smaller, 123, 0, 7, role as u32, initial);
+                core.stream.still_with_zoom(&picture, 123, 0, 7, role as u32, 3000);
+            }
+            assert_eq!(reader.newest_still(), last);
+            core.stream.still_with_zoom(&picture, 123, 0, 7, role as u32, initial);
+            let mut out = vec![0; w * h * 3 / 2];
+            let mut frame = OcFrame::default();
+            assert_eq!(
+                reader.read_still_for_role_with_zoom(&mut last, Some(role as u32), &mut frame, &mut out),
+                Ok(initial)
+            );
+            assert_eq!(
+                (frame.width, frame.height, frame.bytes, frame.still_tag(), frame.timestamp_ns),
+                (size.0, size.1, out.len() as u32, 7, 123)
+            );
+            assert_eq!((&out[..w * h], &out[w * h..]), (&y[..], &uv[..]));
+            assert_eq!(reader.newest(), 0);
+        }
+
+        assert_eq!(obs.lock().unwrap().opens[n..], ["logical-rear"; 5]);
+    }
+
+    #[test]
     fn fallback_uses_its_own_physical_id_geometry_and_still_size_after_switch() {
         #[derive(Default)]
         struct Inventory {
@@ -1523,6 +2536,8 @@ mod tests {
         assert_eq!(core.still_size(), Some((4080, 3060)));
         // An unavailable lens must never resolve to a different rear sensor and report tele5.
         assert_eq!(core.start(tele5, 1920, 1080, 30), Err(libc::EACCES));
+        // Strict capture cannot silently substitute a different ID by matching the role.
+        assert_eq!(core.start_fixed_video(tele3, 1280, 720, 30), Err(libc::EACCES));
         assert_eq!(opened.lock().unwrap().len(), 2);
     }
 

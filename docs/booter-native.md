@@ -475,8 +475,8 @@ before stopping the network manager.
 
 ### S26 Ultra baseband descriptor
 
-The [SM-S948B experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra)
-publishes the scalar descriptor only after eligibility checks and worker
+The [SM-S948B native bridge](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra)
+is automatic on qualified exclusive Android 17 Takeover. Hosted 24B156 publishes the scalar descriptor only after eligibility checks and worker
 startup. It omits device-tree links and opaque firmware configuration.
 
 ## Media and performance

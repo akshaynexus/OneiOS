@@ -25,8 +25,8 @@ and thermal limits make that peak unsuitable as a sustained target.
 
 ## Current source
 
-- [Ultra defaults](s26.md#native-resolution-gpu-defaults) combine [60 Hz and One UI ceilings](https://github.com/akshaynexus/OneiOS/pull/143)
-  with deadline GPU policy, refresh budgeting and prepared blobs
+- [Ultra defaults](s26.md#native-resolution-gpu-defaults) now select 120 Hz, retaining the [One UI ceilings](https://github.com/akshaynexus/OneiOS/pull/143),
+  deadline GPU policy, refresh budgeting and prepared blobs
   ([design](https://github.com/YMGPwcca/OneiOS/commit/7ba075a6),
   [follow-up](https://github.com/YMGPwcca/OneiOS/commit/6d5abc9f),
   [integration](https://github.com/YMGPwcca/OneiOS/commit/828a16ca)).

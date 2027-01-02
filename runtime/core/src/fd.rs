@@ -124,6 +124,99 @@ pub fn sealed_memfd(name: &CStr, flags: libc::c_uint, size: u64) -> io::Result<O
     Ok(file.into())
 }
 
+/// Fixed extent, read-only peer descriptor for a live writer mapping whose slots are
+/// leased by a separate transport protocol. Neither resizing nor new writable mappings are permitted.
+const FIXED_ARENA_SEALS: libc::c_int = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | 0x10; // F_SEAL_FUTURE_WRITE
+
+pub fn fixed_arena_seals_valid(observed: libc::c_int) -> bool {
+    // F_SEAL_EXEC is orthogonal to the mapping; unknown modes or F_SEAL_WRITE are not.
+    observed >= 0 && observed & FIXED_ARENA_SEALS == FIXED_ARENA_SEALS && observed & !(FIXED_ARENA_SEALS | 0x20) == 0
+}
+
+fn read_only(file: &std::fs::File) -> bool {
+    // SAFETY: live descriptor, F_GETFL has no argument.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    flags >= 0 && flags & libc::O_ACCMODE == libc::O_RDONLY
+}
+
+fn fixed_arena_descriptor_valid(file: &std::fs::File, bytes: usize) -> bool {
+    // SAFETY: live descriptor, F_GET_SEALS has no argument.
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    read_only(file) && fixed_arena_seals_valid(seals) && file.metadata().is_ok_and(|m| m.len() == bytes as u64)
+}
+
+pub struct FixedArenaMap {
+    base: std::ptr::NonNull<u8>,
+    bytes: usize,
+}
+
+// SAFETY: unique mapping owner. Only a raw pointer is exposed; the caller must enforce slot ownership
+// and synchronization with any peers before constructing a reference.
+unsafe impl Send for FixedArenaMap {}
+
+impl FixedArenaMap {
+    fn map(fd: RawFd, bytes: usize, writable: bool) -> io::Result<Self> {
+        // SAFETY: a live descriptor of checked extent; this mapping is ours to unmap.
+        let at = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 },
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if at == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(base) = std::ptr::NonNull::new(at.cast()) else {
+            // SAFETY: the successful zero-address mapping is also ours.
+            unsafe { libc::munmap(at, bytes) };
+            return Err(io::Error::other("zero arena mapping"));
+        };
+        Ok(Self { base, bytes })
+    }
+
+    pub fn create(name: &CStr, bytes: usize) -> io::Result<(Self, OwnedFd)> {
+        use std::os::unix::fs::MetadataExt;
+        let writer = std::fs::File::from(memfd(name, libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)?);
+        writer.set_len(bytes as u64)?;
+        let fd = writer.as_raw_fd();
+        let reader = std::fs::File::open(format!("/proc/self/fd/{fd}"))?;
+        let (a, b) = (writer.metadata()?, reader.metadata()?);
+        if (a.dev(), a.ino(), a.len()) != (b.dev(), b.ino(), b.len()) || a.len() != bytes as u64 || !read_only(&reader)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "arena identity"));
+        }
+        let map = Self::map(fd, bytes, true)?;
+        // SAFETY: the original writer mapping must exist before adding F_SEAL_FUTURE_WRITE.
+        let sealed = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, FIXED_ARENA_SEALS) == 0 };
+        if !sealed || !fixed_arena_descriptor_valid(&reader, bytes) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "fixed read-only arena seals"));
+        }
+        Ok((map, reader.into()))
+    }
+
+    pub fn attach(fd: OwnedFd, bytes: usize) -> io::Result<Self> {
+        let reader = std::fs::File::from(fd);
+        if !fixed_arena_descriptor_valid(&reader, bytes) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "fixed read-only arena descriptor"));
+        }
+        Self::map(reader.as_raw_fd(), bytes, false)
+    }
+
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+}
+impl Drop for FixedArenaMap {
+    fn drop(&mut self) {
+        // SAFETY: only our live mapping; a peer's mapping keeps its own retired inode alive.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.bytes) };
+    }
+}
+
 /// The control buffer's size for [`send_with_fds`] and [`recv_with_fds`]: CMSG_SPACE of up to 56 descriptors.
 const CONTROL_BYTES: usize = 256;
 
@@ -237,6 +330,20 @@ pub fn recv_with_fds(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hardened_memfd_seal_is_compatible_but_missing_or_conflicting_seals_are_not() {
+        assert_eq!(FIXED_ARENA_SEALS, 0x17);
+        assert!(fixed_arena_seals_valid(0x17));
+        assert!(fixed_arena_seals_valid(0x37)); // F_SEAL_EXEC is orthogonal to data access.
+        for bit in [libc::F_SEAL_SEAL, libc::F_SEAL_SHRINK, libc::F_SEAL_GROW, 0x0010] {
+            assert!(!fixed_arena_seals_valid(FIXED_ARENA_SEALS & !bit));
+            assert!(!fixed_arena_seals_valid((FIXED_ARENA_SEALS | 0x20) & !bit));
+        }
+        assert!(!fixed_arena_seals_valid(-1)); // fcntl syscall failure is never a valid mask
+        assert!(!fixed_arena_seals_valid(FIXED_ARENA_SEALS | libc::F_SEAL_WRITE));
+        assert!(!fixed_arena_seals_valid(FIXED_ARENA_SEALS | 0x40)); // Unknown new mode: do not speculate.
+    }
+
     use super::*;
     use std::os::fd::AsFd;
 

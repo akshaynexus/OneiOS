@@ -5,6 +5,7 @@
 
 static uint8_t oneios_system_render(NSData *dng, const uint8_t *metadata,
                                    CVPixelBufferRef pixel) {
+  if (!dng || !metadata || !oneios_processed_nv12_output(pixel)) return 0;
   @autoreleasepool {
     @try {
       CIRAWFilter *decoder = [CIRAWFilter filterWithImageData:dng identifierHint:@"com.adobe.raw-image"];

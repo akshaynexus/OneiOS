@@ -39,9 +39,9 @@ the return path available. Do not stop or reconfigure `rild` or `imsd`.
 ## Native radio eligibility
 
 Both engines require Takeover. `native-cellular=0` overrides even
-`s26-cellular=1` and `ONEIOS_IKERNEL_BASEBAND=1`. The environment override
-can start a **live modem bridge** and make physically matched S25 and S26 Ultra
-phones eligible for WDS. S23 Ultra, S24 Ultra and REDMAGIC also require explicit
+`s26-cellular=1` and `ONEIOS_IKERNEL_BASEBAND=1`. The environment override can start a **live modem bridge** on eligible hosts.
+On S26 Ultra the bridge is automatic and explicit `s26-cellular=0` also wins
+over the environment override. S23 Ultra, S24 Ultra and REDMAGIC also require explicit
 `native-cellular=1` for WDS. A simulated baseband or `wifi=cell` excludes it.
 `--baseband-socket` can name a path with no listener. Check
 `ikernel: baseband: disabled (<reason>)`. The app can show `Off (opt-in)`
@@ -59,7 +59,7 @@ substitute for it. iKernel can request a bridge on other phones with
 | S24 Ultra `SM-S928*`, e3q, SM8650 | [Explicit opt-in](#s24-ultra-packet-data-in-ikernel) for WDS | Automatic on SM-S928B only |
 | S25 Ultra `SM-S938*`, pa3q, SM8750 | Profile enables bridge and WDS | Profile requests native cellular |
 | Base S26 `SM-S942*`, m1q, SM8850 | IRadio by default. No WDS fallback | Automatic |
-| S26 Ultra SM-S948B, m3q, SM8850 | [`s26-cellular=1`](#opt-in-native-radio-on-the-galaxy-s26-ultra) for bridge and WDS | Same opt-in, 24B156 only |
+| S26 Ultra SM-S948B, m3q, SM8850 | [Automatic in exclusive Android 17 Takeover](#opt-in-native-radio-on-the-galaxy-s26-ultra) for bridge and WDS | Automatically eligible on 24B156 only |
 | [REDMAGIC 11 Pro+](redmagic.md), NX809J model and device, canoe, SM8850, QTI | `native-cellular=1` for WDS with named or automatic detection | Ineligible |
 
 ### S24 Ultra packet data in iKernel
@@ -105,8 +105,10 @@ informs the hosted 24B156 descriptor. After worker startup the guest
 receives one descriptor with the extra version and scalar fields, without
 copied firmware, boot blobs, hardware-tree pointers or a Samsung IMEI read.
 
-For iKernel, use `oneios-tool phone conf set s26-cellular=1` and the
-[stopped-root procedure above](#s24-ultra-packet-data-in-ikernel).
+For iKernel, a live SM-S948B/m3q/SM8850 match on Android 17 automatically selects
+the native bridge, without a session flag. The [stopped-root procedure above](#s24-ultra-packet-data-in-ikernel)
+reconciles an old root or an explicit recovery opt-out; a switch still requires exclusive
+Takeover with Android framework processes stopped.
 `sync-v54` removes the obsolete `ikernel-cell-data` job. `prepare-v54`
 also removes its executable, which triggers guest refresh, and synchronizes
 two guarded cache changes. CoreTelephony runs the capability query and
@@ -114,7 +116,10 @@ SystemStatus reports dual SIM only on success. Stock slot state remains
 authoritative. Method-specific instruction context governs matching.
 Unknown or ambiguous signatures stay untouched. Ownership markers permit
 restore or migration. An owned change with an unverified signature fails.
-To disable, set `s26-cellular=0` and reconcile the root before a new session.
+To disable the native bridge, set `s26-cellular=0` or `native-cellular=0` and reconcile
+the root before a new session. IRadio reads radio state when the native bridge owns the
+bearer; when it is disabled, IRadio can own the fallback data call. Hosted S26 Ultra
+selects legacy mobile data automatically when no Wi-Fi or native bridge is available.
 
 On 24C69, [5471fd9b](https://github.com/akshaynexus/OneiOS/commit/5471fd9b)
 opened the channel and published two DNS servers in both directions of a

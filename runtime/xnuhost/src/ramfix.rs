@@ -833,8 +833,8 @@ mod tests {
         assert!(v.valve(ram.base, 0));
         // (other tests of this binary may lock at once: VmLck back to at most what it was plus theirs)
         drop(ram);
-        // Past the limit: ENOMEM (or EPERM), a clean fallback.
-        if l.rlim_cur != libc::RLIM_INFINITY {
+        // Past the limit: ENOMEM (or EPERM), a clean fallback. CAP_IPC_LOCK locks past the limit, so it skips too.
+        if l.rlim_cur != libc::RLIM_INFINITY && cap_ipc_lock() != Some(true) {
             let big = (l.rlim_cur + 8 * M) & !(M - 1);
             let ram = TestRam::new(big).expect("memfd");
             let r = Ramfix::new(Options { lock: true, step: big, ..Options::default() });

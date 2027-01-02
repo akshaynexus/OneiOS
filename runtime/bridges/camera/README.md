@@ -74,6 +74,86 @@ Camera still opens afterward. Never stop Android services to simulate takeover.
   timestamps spanning at most 5 s, no interval over 1.5 times the target
   and at least 95% of the requested rate.
 
+## S26 Ultra logical Photo and Video
+
+On SM-S948, a matched native kit discovers the logical rear parent and all
+four calibrated optics from the provider, rather than assuming camera IDs.
+Logical Video (`LGV2`) admits exact normal YUV tuples and carries the initial
+wide-relative zoom before capture. Logical Photo (`LPH1`) requires a real
+combined preview/still session and frame-correlated physical-member results.
+The HAL owns logical lens selection; host feedback reports the actual member
+and applied zoom, not merely the requested button. Ordinary logical capture may
+use a qualified physical route before acknowledgment, not after it. RAW16
+sensor input remains separate.
+
+S26 Ultra processed NV12 uses [camera socket V2](../../xnuhost/src/ikernel_host/camera_link/shared_nv12.rs)
+for all five roles, including preview, Photo stills and movie snapshots.
+Ordinary marker 7/15 startup requires a connection-local, read-only four-slot arena
+with the negotiated preview/still geometry (even axes, at most 4096×3072
+or rotated). Exact epoch/sequence/slot releases follow the guest's independent
+Fig pool copy. Reject missing or unsupported negotiation instead of sending
+inline NV12. Other devices retain their compatibility paths. RAW16 tag 3 is
+not an NV12 fallback.
+
+### Qualified high-resolution rear Photo
+
+Direct HAL 5712×4284 YUV probes passed Wide, Ultra, Tele3 and Tele5 in one
+logical parent `0` session, with three matched preview frames before/after
+capture, return to Wide and clean close. All qualified native rear Triple
+Photo presets use one canonical 4000×3000 AV/Fig sensor identity, not two
+indistinguishable still format rows. Its continuous preview is 1440×1080;
+the qualified independent StillImage default is 5712×4284.
+An ordinary 4000×3000 still is allowed for the logical group only after a
+confirmed 24MP failure and a fresh native binding with an exact 12MP pool.
+A terminal failure never retries the same shutter or changes geometry in
+the current connection. Native automatic rebind is unverified.
+Native 48MP (8064×6048) is restricted to qualified Wide 1×. The HAL source
+and V2 arena remain 8160×6120; the guest copies an exact centered NV12 crop
+(48 columns and 36 rows removed from each edge), without upscaling. A different
+native still geometry requires a fresh transport and an exact bound pool.
+Isolated Tele3 success is not group proof; Ultra and Tele5 failed the 50MP
+vendor path. `LPH3` (24MP) and `LPH2` (Wide source50) retain their separate
+single-slot V2 still arena. Preview retains ordinary leases.
+Native 24MP was verified on all four rear members (five original 5712×4284
+JPEGs); native 48MP selection and saved dimensions are not yet verified.
+
+### Normal PRIVATE Video
+
+S26 Ultra iOS discovers eligible PRIVATE Video modes by default with a matching
+helper, host and prepared ISP; no manual flag is needed. An explicit
+[`ikernel-camera-private-video=0`](../../../docs/switches.md#native-ikernel-and-experimental-vms)
+retains ordinary capture. `LPV1` is separate from normal YUV admission.
+FHD and UHD 24/30/60 are exact candidates; 24 requires
+a fixed AE range and compatible advertised minimum durations for both
+outputs. `camctl --backend hal query-private-video` (and `query-private-video24`
+for the 24-specific settings-aware query) checks eligibility without capture. No
+constrained-high-speed 120 FPS or PAL alias is synthesized. The matching
+CameraUI adapter suppresses PAL aliases and qualifies native 24 and UHD60
+picker capabilities against the actual profile and typed CameraUI ABI.
+
+For an authorized targeted capture diagnostic use:
+
+```sh
+./camctl --backend hal --camera wide --size 3840x2160 --fps 60 probe-private-video
+```
+
+The same diagnostic accepts qualified FHD/UHD 24/30/60, including an explicit
+rear `--logical-parent ID` only from enumerated provider metadata. It requires
+a matching AIDL v3 settings-aware query and NORMAL session, with an independent
+FHD YUV preview and PRIVATE recording output; both are requested each frame.
+The GPU imports the negotiated opaque AHardwareBuffer and packs real NV12
+rather than CPU-mapping vendor compression. Fences, buffer ownership, SHUTTER
+and active-member evidence gate start. The live guest receives full-resolution
+V2 pixels and retains iOS rendering, encoding and MOV/audio ownership. A
+requested PRIVATE start fails closed, without physical or inline NV12 fallback.
+
+Ordinary 24 and FHD30 retain staging; native UHD30 and FHD/UHD60 may pack
+straight into the helper ring. Both live 60 FPS lanes have bounded managed
+buffer headroom. GPU readback and host/guest copies remain; this is not a
+zero-copy connection to MediaCodec. See [per-mode acceptance](../../../docs/camera-todo.md#s26-ultra-follow-up).
+Neither a static capability, a positive query nor a CameraUI label measures
+sustained recording FPS.
+
 ## Backend selection
 
 [core.rs](core.rs) selects `auto` by default. With `system_server` running,
@@ -151,8 +231,9 @@ also terminate the helper.
 | [Hosted](virtio_camera.rs) | `oneios,camera` copies each delivered frame into a [guest buffer](../../../drivers/camera/README.md#virtio-transport) up to 3840×2160. The [hosted plug-in](../../../userland/camera/README.md) requests 1080p30. |
 | [iKernel socket](../../../docs/booter.md#native-camera-stream-changes) | `camera.sock` accepts rear 5, front 7, ultrawide `0x11` and telephotos `0x12`/`0x13`. A 16-byte little-endian header gives preview and still dimensions. Frames start with tag and 64-bit ns timestamp. Rotate by `(orientation + 270) % 360`. Send packed unrotated NV12 directly, using persistent parallel strips for padded or rotated frames. |
 
-Native startup collects options for 40 ms with a 64-byte control payload
-limit. Start and Stop acknowledgments allow 8 s and 2 s respectively.
+Legacy native startup collects options for 40 ms with a 64-byte control payload
+limit. S26 Ultra requires the complete shared startup described above. Start
+and Stop acknowledgments allow 8 s and 2 s respectively.
 After 1.5 s an available first frame can define the header even if its mode
 differs. Keep the buffer and offset over short writes. A 4 MiB send buffer
 and 15 s no-progress bound tolerate H.264 and QuickTime setup stalls that

@@ -139,7 +139,7 @@ Host regression tests cover these paths. Reports 80, 87 and 92 in the
 
 ## 7f. S Pen
 
-The Galaxy S24 Ultra profile sets `pen=auto`. The generic configuration
+The Galaxy S24 Ultra and S26 Ultra profiles set `pen=auto`. The generic configuration
 starts with `pen=off`. Check image and session overrides before comparing
 devices. Wacom EMR writing requires neither battery nor Bluetooth pairing.
 

@@ -156,12 +156,78 @@ impl Coding {
 /// The device's worker's wake-up, which a session calls when a coded unit (or a drain's end) is ready for its poll.
 pub type Wakeup = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+pub use xh_core::time::StageTiming;
+
+/// Tightly packed UHD NV12 payload, exclusive of any wire header.
+pub const NATIVE_UHD60_NV12_BYTES: usize = 3840 * 2160 * 3 / 2;
+/// Maximum host ingress prefix and single nonblocking direct read.
+pub const DIRECT_RAW_CHUNK: usize = 64 * 1024;
+
+/// Exact native UHD24/30/60 NV12 transport/measurements only; the caller must also qualify the native session.
+/// Not a claim of Camera.app identity or supported cadence.
+pub fn uhd_nv12_transport(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
+    (width, height) == (3840, 2160)
+        && recording_nv12(input, config)
+        && (matches!(config.fps, 30 | 60) || (config.fps == 24 && config.gop_frames != Some(1)))
+}
+
+fn recording_nv12(input: u32, config: &EncoderConfig) -> bool {
+    input == MEDIA_PIXFMT_NV12 && !matches!(config.gop_frames, Some(AIRPLAY_SCREEN_GOP | AIRPLAY_DISPLAY_AVC_GOP))
+}
+
+pub(crate) fn movie_copy_eligible(input: u32, width: u32, height: u32, config: &EncoderConfig) -> bool {
+    config.gop_frames != Some(1)
+        && (uhd_nv12_transport(input, width, height, config)
+            || ((width, height) == (1920, 1080) && matches!(config.fps, 30 | 60) && recording_nv12(input, config)))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InputStageTiming {
+    pub dequeue: StageTiming,
+    pub copy: StageTiming,
+    pub queue: StageTiming,
+    pub dequeue_busy: u64,
+}
+
 /// One encoder session on a backend (`br_enc_session`). Dropping it closes it.
 pub trait Session: Send {
     /// Feeds one frame, tightly packed in the session's input format (NV12: w*h luma + w*h/2 chroma; P010: the same
     /// with two bytes a sample); pts in microseconds; `force_key` asks for an IDR. The backend copies what it needs:
     /// the caller may reuse the buffer at once. An errno on failure.
     fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32>;
+    /// Whether the helper already admitted a RAW1 arena for this session.
+    fn direct_input_enabled(&self) -> bool {
+        false
+    }
+    /// Optional host-only ingress into the negotiated RAW1 arena. A false
+    /// return changes nothing and permits the caller's ordinary buffered feed.
+    /// Once accepted, finish this single input or drop the session; do not feed
+    /// a second packet or retry a partially consumed packet on another path.
+    fn begin_direct_input(&mut self, _bytes: usize, _prefix: &[u8]) -> bool {
+        false
+    }
+    /// Supply a bounded writable remainder to one nonblocking reader call.
+    /// The reader cannot retain the borrowed slot after returning. A successful
+    /// count advances exactly that many bytes; EOF/error never publishes it.
+    fn read_direct_input(
+        &mut self,
+        _read: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
+    /// Publish only after the complete frame was received. Same PTS/force and
+    /// hardware ownership semantics as feed(), with no second pixel copy.
+    fn finish_direct_input(&mut self, _pts_us: i64, _force_key: bool) -> Result<(), i32> {
+        Err(libc::ENOTSUP)
+    }
+
+    /// Diagnostic only: the helper scopes this to an exact native UHD24/30/60 NV12 session.
+    fn enable_input_timing(&mut self) {}
+    /// Only eligible native HD30/60 or UHD24/30/60 NV12 movie inputs enable a persistent copy pool.
+    fn enable_movie_copy(&mut self) {}
+    fn input_timing(&self) -> Option<InputStageTiming> {
+        None
+    }
     /// Asks the backend to finish every frame fed so far (end of stream).
     fn drain(&mut self) -> Result<(), i32>;
     /// One coded access unit, Annex-B (start codes), into `buf`, or an errno.
@@ -174,6 +240,11 @@ pub trait Session: Send {
     /// How this session codes its pictures.
     fn coding(&self) -> Coding {
         Coding::Eight
+    }
+    /// Optional backend's actual selected component and configured format,
+    /// queried after a successful open. This is not a sustained-rate claim.
+    fn open_info(&self) -> Option<String> {
+        None
     }
     /// The device's worker hands its wake-up over once, when the session opens (2026-11-25). A session that keeps it
     /// and calls it each time a poll would find something (a coded unit, a drain's end, its helper gone) says true;
@@ -255,6 +326,19 @@ pub trait Backend: Send + Sync {
     ) -> Result<Box<dyn Session>, Refusal> {
         self.open_with_config(codec, input, width, height, config).ok_or(Refusal::Config)
     }
+    /// Native OCDC has explicit async terminal failure completion and can
+    /// reject an affected encoder epoch. Hosted virtio-media does not yet use
+    /// this contract; preserve its existing open_with_config behavior.
+    fn open_checked_terminal(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Result<Box<dyn Session>, Refusal> {
+        self.open_checked(codec, input, width, height, config)
+    }
     /// What a refusal line may add (the helper: the Android media services that were not registered when it started,
     /// the likely reason its MediaCodec open waited). None: nothing to add.
     fn refusal_note(&self) -> Option<String> {
@@ -280,6 +364,42 @@ pub fn p010_to_nv12(p010: &[u8], nv12: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn movie_copy_and_raw_transport_have_distinct_native_mode_gates() {
+        for fps in [0, 24, 25, 30, 50, 60, 120] {
+            for (input, w, h, copy, raw) in [
+                (MEDIA_PIXFMT_NV12, 1920, 1080, true, false),
+                (MEDIA_PIXFMT_NV12, 3840, 2160, true, true),
+                (MEDIA_PIXFMT_NV12, 1280, 720, false, false),
+                (MEDIA_PIXFMT_P010, 1920, 1080, false, false),
+                (MEDIA_PIXFMT_P010, 3840, 2160, false, false),
+            ] {
+                for (gop, allow_copy, allow_raw) in [
+                    (None, true, true),
+                    (Some(30), true, true),
+                    (Some(1), false, true),
+                    (Some(AIRPLAY_SCREEN_GOP), false, false),
+                    (Some(AIRPLAY_DISPLAY_AVC_GOP), false, false),
+                ] {
+                    let c = EncoderConfig { fps, gop_frames: gop, ..Default::default() };
+                    let movie_rate = matches!(fps, 30 | 60) || (fps == 24 && w == 3840 && gop != Some(1));
+                    assert_eq!(movie_copy_eligible(input, w, h, &c), copy && allow_copy && movie_rate);
+                    assert_eq!(uhd_nv12_transport(input, w, h, &c), raw && allow_raw && movie_rate);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stage_timing_reports_count_mean_and_max() {
+        use std::time::Duration;
+        let mut timing = StageTiming::default();
+        assert_eq!(timing.summary(), [0; 3]);
+        timing.note(Duration::from_micros(500));
+        timing.note(Duration::from_micros(1500));
+        assert_eq!(timing.summary(), [2, 1000, 1500]);
+    }
+
     use super::*;
 
     #[test]

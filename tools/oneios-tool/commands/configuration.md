@@ -90,7 +90,7 @@ SoC, platform, soc0, device tree and unknown cases, including stand-in phone pro
 
 | Result | Interpretation |
 |---|---|
-| Galaxy S24 Ultra SM-S928B | `host: galaxy-s24-ultra` includes `pen=auto` and `encoder=auto`. S26 Ultra includes `ONEIOS_BRIGHT_MAX=2300` and `ONEIOS_AUDIO_PROBE_PREFILL=1`. |
+| Galaxy S24 Ultra SM-S928B | `host: galaxy-s24-ultra` includes `pen=auto` and `encoder=auto`. S26 Ultra likewise defaults to `pen=auto` and `encoder=auto`, with `ONEIOS_BRIGHT_MAX=2300` and `ONEIOS_AUDIO_PROBE_PREFILL=1`. |
 | Galaxy S25 Ultra | `decoder-av1-seq=1` keeps the stream AV1 sequence header when the container duplicates it. Inspect `phone conf show`. With iOS stopped, `phone conf set decoder-av1-seq=0` passes both headers next session. `phone conf unset decoder-av1-seq` restores default. Host-tested only. |
 | Galaxy A56 and A55 | Hosted defaults include `gpu=auto`, `panel-fallback=1080x2340@120`, 720×1560, scale 2, 60 Hz, `return-graceful-ms=4000` and `astc=0`. A56 adds Treble haptics and backend fallback, A55 adds `ios16-serial=ONEIOS16A55` and `ram-heap=1`. Galaxy A-series iKernel is unsupported. |
 | [S22 SCG13](../../../docs/s22.md) and [REDMAGIC NX809J](../../../docs/redmagic.md) | Exact model, device, SoC and platform (also `soc_manufacturer=QTI` for NX809J). `exact_models`, empty `models` for older clients, `requires_metal=true`. iKernel only, 24C69 and 24B156. Named rows still have `tested=false` and `takeover=false` pending validation. |

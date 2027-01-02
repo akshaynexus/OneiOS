@@ -33,8 +33,11 @@ Select a comma-separated subset with `--guest-parts`.
   Build it with [ultra-island](../../../docs/port-handoff/island-boot39.md) for layout changes.
   `status-bar` supplies the signed [2× notch helper](../../../docs/userland.md#split-status-bar)
   in `guest/usr/libexec/`. `boot-guard` provides the [S25 FE startup guard](../../../docs/native-runtime.md#s25-fe-springboard-startup).
-- V54 installs `camera-zoom` only on `SM-S948*` with `24B156`. It affects Camera.app zoom stops.
-  The [camera provider](../../../docs/port-handoff/boot39-camera.md) configures each rear stream.
+- V54 uses the manifest-verified current `camera-zoom` adapter on `SM-S948*`
+  with a verified iOS 27.x product version; its CameraUI ABI and profile checks
+  qualify zoom and movie controls. A tool-only update cannot upgrade an older
+  staged adapter. The [camera provider](../../../docs/port-handoff/boot39-camera.md)
+  configures each rear stream.
 - `netbench` builds [one source](../../../runtime/ikernel/tests/netbench.c) into static arm64
   `bench/netbench-android` and signed arm64e `bench/netbench-ios` for `phone ikernel netbench`.
   Explicit selection requires NDK and iOS tools. An unfiltered guest build can skip the Android

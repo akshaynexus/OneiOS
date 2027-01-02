@@ -296,6 +296,8 @@ pub struct Settings {
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
+    /// Request the S26 Ultra dual-stream PRIVATE recording route by default; exact capability gates remain.
+    pub camera_private_video: bool,
     /// Preserve native island traits unless the profile selects a conventional notch.
     pub dynamic_island: bool,
     /// Use iDroid's uncompressed system-memory mode on the Mi A3 GSI.
@@ -345,6 +347,10 @@ const KEYS: &[&str] = &[
     "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
+    "ikernel-camera-video-probe",
+    "ikernel-camera-private-video",
+    "ikernel-camera-private-companion",
+    "ikernel-camera-fhd25-alias",
     "ikernel-dynamic-island",
     "ikernel-turnip-uncompressed",
     "ikernel-refresh-source",
@@ -383,6 +389,7 @@ impl Default for Settings {
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
+            camera_private_video: true,
             dynamic_island: true,
             turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
@@ -441,6 +448,11 @@ fn default_root(image: &str) -> String {
 }
 
 impl Settings {
+    /// Use the session policy, never caller environment variables. Other devices and
+    /// macOS stay on the ordinary path even if handed a configuration from S26 Ultra.
+    pub fn private_camera_enabled(&self, model: &str, is_macos: bool) -> bool {
+        self.camera_private_video && !is_macos && model.starts_with("SM-S948")
+    }
     /// One `ikernel-*` KEY=VALUE.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), KeyError> {
         let Some(&known) = KEYS.iter().find(|k| **k == key) else { return Err(KeyError::Unknown) };
@@ -498,6 +510,11 @@ impl Settings {
             }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
+            "ikernel-camera-private-video" => self.camera_private_video = parse_bool(value)?,
+            // The opt-in probe runs in prepare, never in xnuhost. Retired keys remain typed no-ops.
+            "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" | "ikernel-camera-private-companion" => {
+                parse_bool(value)?;
+            }
             "ikernel-dynamic-island" => self.dynamic_island = parse_bool(value)?,
             "ikernel-turnip-uncompressed" => self.turnip_uncompressed = parse_bool(value)?,
             "ikernel-refresh-source" => {
@@ -573,6 +590,8 @@ impl Settings {
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
+                "ikernel-camera-private-video" => self.camera_private_video = lower.camera_private_video,
+                "ikernel-camera-video-probe" | "ikernel-camera-fhd25-alias" | "ikernel-camera-private-companion" => {} // prepare-only or retired
                 "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
                 "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
@@ -793,18 +812,6 @@ pub fn argv_for_display(s: &Settings, panel: Panel, profile: &str, scale: u32) -
 /// flags, and omits iOS-only sockets (`torch`, `gnss`, `baseband`, `carplay`, `avc`) and jailbreak switches.
 pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, touch_rotate: u32) -> Vec<String> {
     argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, GpuEngine::Reims, true)
-}
-
-pub fn argv_for_guest_display(
-    s: &Settings,
-    panel: Panel,
-    ppi: u32,
-    guest_os: GuestOs,
-    touch_rotate: u32,
-    profile: &str,
-    scale: u32,
-) -> Vec<String> {
-    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, profile, scale, GpuEngine::Reims, true)
 }
 
 /// Guest-OS- and GPU-engine-aware `ikernel` command line:
@@ -1043,6 +1050,76 @@ mod tests {
         assert_eq!(s.root, "/x/root", "the lower layer fills what the higher did not give");
         assert!(!s.realtime);
         assert_eq!(s.gpu_driver, "off", "the higher layer's gpu-driver override wins");
+    }
+
+    #[test]
+    fn private_camera_option_defaults_on_only_for_s26_ios_and_respects_explicit_off() {
+        let key = "ikernel-camera-private-video";
+        let switch = oneios_switches::switch(key).unwrap();
+        let rule = switch.rule();
+        let defaults = Settings::default();
+        assert_eq!(switch.default, "1");
+        assert_eq!(switch.off, Some("0"));
+        assert!(defaults.private_camera_enabled("SM-S948B", false));
+        assert!(!defaults.private_camera_enabled("SM-S948B", true));
+        for model in ["SM-S928B", "SM-S942B", "", "other"] {
+            assert!(!defaults.private_camera_enabled(model, false));
+        }
+        for (value, enabled) in
+            [("0", false), ("no", false), ("false", false), ("1", true), ("yes", true), ("true", true)]
+        {
+            assert!(oneios_switches::check(&rule, value).is_ok());
+            let mut lower = Settings::default();
+            lower.set(key, value).unwrap();
+            let mut session = Settings::default();
+            session.merge_under(&lower);
+            assert_eq!(session.private_camera_enabled("SM-S948B", false), enabled);
+            for model in ["SM-S928B", "SM-S942B", "", "other"] {
+                assert!(!session.private_camera_enabled(model, false));
+            }
+            assert!(!session.private_camera_enabled("SM-S948B", true));
+            session.set(key, "0").unwrap();
+            session.merge_under(&lower);
+            assert!(!session.private_camera_enabled("SM-S948B", false), "explicit next-run off wins");
+        }
+        let mut rejected = Settings::default();
+        assert!(oneios_switches::check(&rule, "auto").is_err());
+        assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
+        assert_eq!(rejected, defaults);
+    }
+
+    #[test]
+    fn retired_camera_options_are_typed_but_never_enable_runtime_features() {
+        assert!(oneios_switches::switch("ikernel-camera-private-companion").is_none());
+        for key in ["ikernel-camera-video-probe", "ikernel-camera-private-companion"] {
+            let rule = oneios_switches::key_named(key).unwrap().rule();
+            for value in ["0", "no", "false", "1", "yes", "true"] {
+                assert!(oneios_switches::check(&rule, value).is_ok());
+                for video in ["0", "1"] {
+                    let mut baseline = Settings::default();
+                    baseline.set("ikernel-camera-private-video", video).unwrap();
+                    let mut lower = baseline.clone();
+                    lower.set(key, value).unwrap();
+                    let mut merged = Settings::default();
+                    merged.merge_under(&lower);
+                    assert!(merged.given.remove(key));
+                    assert_eq!(merged, baseline);
+                    assert_eq!(merged.private_camera_enabled("SM-S948B", false), video == "1");
+                    assert!(!merged.private_camera_enabled("SM-S928B", false));
+                    assert!(!merged.private_camera_enabled("SM-S948B", true));
+                }
+                let mut lower = Settings::default();
+                lower.set(key, value).unwrap();
+                let mut merged = Settings::default();
+                merged.merge_under(&lower);
+                assert!(merged.given.remove(key));
+                assert_eq!(merged, Settings::default());
+            }
+            let mut rejected = Settings::default();
+            assert!(oneios_switches::check(&rule, "auto").is_err());
+            assert_eq!(rejected.set(key, "auto"), Err(KeyError::Bad));
+            assert_eq!(rejected, Settings::default());
+        }
     }
 
     #[test]
@@ -1355,6 +1432,7 @@ mod tests {
         assert_eq!(s.set("ikernel-swap-release", "maybe"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-swap-pacing", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-home-grid", "2"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-camera-fhd25-alias", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-refresh-source", "vrr"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-gpu-deadline-submit", ""), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-scanout-ubwc", "auto"), Err(KeyError::Bad));
@@ -1371,6 +1449,7 @@ mod tests {
         lower.set("ikernel-swap-release", "0").unwrap();
         lower.set("ikernel-swap-pacing", "0").unwrap();
         lower.set("ikernel-home-grid", "0").unwrap();
+        lower.set("ikernel-camera-fhd25-alias", "1").unwrap();
         lower.set("ikernel-refresh-source", "kms").unwrap();
         lower.set("ikernel-gpu-deadline-submit", "0").unwrap();
         lower.set("ikernel-gpu-wide-region", "0").unwrap();
@@ -1382,6 +1461,7 @@ mod tests {
         assert!(!s.swap_release, "lower layer swap-release=0 fills unset higher key");
         assert!(!s.swap_pacing && s.was_set("ikernel-swap-pacing"));
         assert!(!s.home_grid && s.was_set("ikernel-home-grid"));
+        assert!(s.was_set("ikernel-camera-fhd25-alias")); // recognized, no runtime effect
         assert_eq!(s.refresh_source, RefreshSource::Legacy, "higher layer refresh-source=legacy wins");
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
         assert!(!s.gpu_wide_region);

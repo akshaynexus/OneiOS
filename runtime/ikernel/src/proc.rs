@@ -1425,12 +1425,16 @@ fn camera_zoom_dylib_exists() -> bool {
     guest_regular_file_exists(kCameraZoomDylibPath)
 }
 
-fn wants_camera_zoom(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+pub(crate) fn is_camera_app(path: &[u8]) -> bool {
     let normalized = path
         .strip_prefix(b"/private/preboot/Cryptexes/OS")
         .or_else(|| path.strip_prefix(b"/System/Cryptexes/OS"))
         .unwrap_or(path);
-    (exists && normalized == b"/Applications/Camera.app/Camera").then_some(kCameraZoomDylibPath.to_bytes())
+    normalized == b"/Applications/Camera.app/Camera"
+}
+
+fn wants_camera_zoom(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    (exists && is_camera_app(path)).then_some(kCameraZoomDylibPath.to_bytes())
 }
 
 /// Builds a NUL-terminated `DYLD_INSERT_LIBRARIES=<merged>` entry without duplicating `dylib`.

@@ -407,6 +407,17 @@ mod tests {
         // boot-args names the word: boot-args-add's is not used
         let p = parse(&cat(), "boot-args=-v oneios-audio-rt=1\nboot-args-add=oneios-audio-rt=0\n");
         assert!(p.warnings.iter().any(|w| w.message.contains("not used")), "{:?}", p.warnings);
+        // Retired camera key stays a valid editable boolean, not a live movie mode.
+        let key = "ikernel-camera-fhd25-alias";
+        let text = "# camera test\nikernel-home-grid=1\n";
+        let mut edited = text.to_owned();
+        for value in ["1", "0"] {
+            edited = edit(&cat(), &edited, &[(key.into(), Some(value.into()))]).unwrap();
+            let p = parse(&cat(), &edited);
+            assert!(p.errors.is_empty() && p.unknown.is_empty() && edited.contains(text));
+            assert!(p.set.contains(&(key.into(), value.into())));
+        }
+        assert_eq!(edit(&cat(), &edited, &[(key.into(), None)]).unwrap(), text);
         // a missing file reads as an empty one
         let p = parse(&cat(), "");
         assert!(p.set.is_empty() && p.errors.is_empty());
@@ -524,6 +535,7 @@ mod tests {
         let c = cat();
         let ch = |n: &str, v: &str| (n.to_string(), Some(v.to_string()));
         for (n, v) in [
+            ("ikernel-camera-fhd25-alias", "2"),
             ("gpu-down", "top"),
             ("oneios-pool-cut", "yes"),
             ("sensors-hz", "1"),

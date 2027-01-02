@@ -5,7 +5,7 @@
 //! process's environment, which its helper inherits: a test binary of its own). Every unit must come back with no
 //! further feed.
 
-use oneencoder::backend::{Backend, Polled};
+use oneencoder::backend::{Backend, Polled, Session};
 use oneencoder::backend_helper::HelperBackend;
 use oneencoder::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12};
 use std::time::{Duration, Instant};
@@ -35,4 +35,52 @@ fn units_after_the_feeds_stopped() {
     assert!(began.elapsed() < Duration::from_millis(1500), "soon after they were coded ({:?})", began.elapsed());
     drop(s);
     b.stop();
+}
+
+fn next_output(enc: &mut dyn Session, buf: &mut [u8]) -> Result<Polled, i32> {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let p = enc.poll(buf)?;
+        if p != Polled::default() {
+            return Ok(p);
+        }
+        assert!(Instant::now() < until, "helper never delivered output");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A malformed input is accepted by the transport but rejected by the actual
+/// helper. It must wake the client with a terminal error, not strand the input.
+#[test]
+fn rejected_helper_feed_faults_one_session_and_next_session_can_encode() {
+    let b = HelperBackend::new(env!("CARGO_BIN_EXE_oneios-encoder"));
+    let mut broken =
+        b.open_checked_terminal(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 64, 64, &Default::default()).expect("opened");
+    assert!(broken.feed(&[1], 0, true).is_ok()); // copied to the helper
+    let mut buf = vec![0u8; 1 << 20];
+    assert_eq!(next_output(&mut *broken, &mut buf), Err(libc::EINVAL));
+    assert_eq!(broken.poll(&mut buf).unwrap(), Polled::default()); // not a repeated poll error
+    let frame = vec![128u8; 64 * 64 * 3 / 2];
+    assert_eq!(broken.feed(&frame, 33_333, true), Err(libc::EINVAL));
+    drop(broken);
+
+    let mut good = b
+        .open_checked_terminal(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 64, 64, &Default::default())
+        .expect("different encoder epoch");
+    assert!(good.feed(&frame, 0, true).is_ok());
+    let p = next_output(&mut *good, &mut buf).unwrap();
+    assert!(p.bytes > 0);
+    assert_eq!(p.pts_us, 0);
+}
+
+#[test]
+fn legacy_hosted_session_can_encode_after_rejected_input() {
+    let b = HelperBackend::new(env!("CARGO_BIN_EXE_oneios-encoder"));
+    let mut enc = b.open(MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 64, 64).expect("opened");
+    assert!(enc.feed(&[1], 0, true).is_ok());
+    let frame = vec![128u8; 64 * 64 * 3 / 2];
+    assert!(enc.feed(&frame, 33333, true).is_ok());
+    let p = next_output(&mut *enc, &mut vec![0; 1 << 20]).unwrap();
+    assert!(p.bytes > 0);
+    assert_eq!(p.pts_us, 33333);
 }

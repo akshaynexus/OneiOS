@@ -447,7 +447,11 @@ fn env() -> Vec<String> {
 fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
     config.session_mode == crate::config::SessionMode::Takeover
         && config.native_cellular != Some(false)
-        && (config.native_cellular_request() == Some(true) || env_requested)
+        && if config.s26_ultra_cellular_profile() {
+            config.s26_cellular.unwrap_or(true)
+        } else {
+            config.native_cellular_request() == Some(true) || env_requested
+        }
 }
 
 fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'static str> {
@@ -459,7 +463,7 @@ fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'st
     } else if config.session_mode != crate::config::SessionMode::Takeover {
         "requires session-mode=takeover"
     } else if config.s26_ultra_cellular_profile() {
-        "opt-in on Galaxy S26 Ultra; set s26-cellular=1 and re-run sync-v54"
+        "explicitly disabled by s26-cellular=0"
     } else {
         "opt-in in iKernel; set native-cellular=1 and re-run sync-v54"
     })
@@ -816,10 +820,25 @@ pub fn main(config: &Config) -> i32 {
         String::new()
     };
     let env_baseband = std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1");
-    let baseband_enabled = !is_macos && baseband_enabled(config, env_baseband);
+    // The S26 Ultra automatic bridge requires a live, physically matched phone;
+    // neither a forced profile nor a saved property dump can open its modem.
+    let s26_radio_host = !config.s26_ultra_cellular_profile()
+        || (cfg!(target_os = "android")
+            && host_read("", "")
+                .is_ok_and(|physical| crate::session::native_cellular_host("galaxy-s26-ultra", &physical))
+            && super::supervisor::worker_command("getprop")
+                .arg("ro.build.version.release")
+                .output()
+                .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "17")
+            && ["system_server", "com.android.phone"].into_iter().all(|name| {
+                super::supervisor::worker_command("pidof").arg(name).output().is_ok_and(|o| o.status.code() == Some(1))
+            }));
+    let baseband_enabled = !is_macos && s26_radio_host && baseband_enabled(config, env_baseband);
     if !is_macos {
         if let Some(reason) = baseband_disabled_reason(config, env_baseband) {
             logi!("ikernel: baseband: disabled ({})", reason);
+        } else if !s26_radio_host {
+            logi!("ikernel: baseband: disabled (requires physically matched SM-S948B / m3q / SM8850 and exclusive Android 17 Takeover)");
         }
     }
     let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
@@ -869,6 +888,8 @@ pub fn main(config: &Config) -> i32 {
         mic_dir,
         mic_headroom_db,
         camera_socket: if is_macos { String::new() } else { s.camera_socket() },
+        camera_private_video: s.private_camera_enabled(&model, is_macos),
+        camera_touch_idle: !is_macos && model.starts_with("SM-S948"),
         bt_socket: s.bt_socket(),
         brightness_socket: s.brightness_socket(),
         gnss_socket: if is_macos { String::new() } else { s.gnss_socket() },
@@ -1735,12 +1756,13 @@ mod tests {
         let mut config = Config::default();
         config.session_mode = SessionMode::Takeover;
         config.host = onebridges::hw::host_find("galaxy-s26-ultra").map(Host);
+        assert!(baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), None);
+        config.s26_cellular = Some(false);
         assert!(!baseband_enabled(&config, false));
-        assert_eq!(
-            baseband_disabled_reason(&config, false),
-            Some("opt-in on Galaxy S26 Ultra; set s26-cellular=1 and re-run sync-v54")
-        );
-        config.s26_cellular = true;
+        assert!(!baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, false), Some("explicitly disabled by s26-cellular=0"));
+        config.s26_cellular = Some(true);
         assert!(baseband_enabled(&config, false));
         assert_eq!(baseband_disabled_reason(&config, false), None);
         config.native_cellular = Some(false);

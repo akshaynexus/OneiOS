@@ -41,6 +41,27 @@ pub fn monotonic_s() -> f64 {
     seconds(libc::CLOCK_MONOTONIC)
 }
 
+/// Session-local aggregate: number of completed observations, mean and maximum wall-clock µs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageTiming {
+    calls: u64,
+    total_ns: u64,
+    max_ns: u64,
+}
+
+impl StageTiming {
+    pub fn note(&mut self, elapsed: std::time::Duration) {
+        let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.calls = self.calls.saturating_add(1);
+        self.total_ns = self.total_ns.saturating_add(ns);
+        self.max_ns = self.max_ns.max(ns);
+    }
+
+    pub fn summary(self) -> [u64; 3] {
+        [self.calls, self.total_ns.checked_div(self.calls).unwrap_or(0) / 1000, self.max_ns / 1000]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -68,6 +68,11 @@ before changing a stopped installation.
   so the profile omits cinematic array processing. `ONEIOS_IKERNEL_MIC=0` omits the input.
 - **SM-S948 rear wide.** Fixed-rate video uses a separate transport from 4:3 Photo
   preview. The ISP drains the previous stream and honors Stop during the format change.
+  Repeated writes to the same format preserve a pending movie-rate bound; a format,
+  lens or session change resets it. First per-port output updates normalize removal
+  markers. The [S26 Ultra CameraUI adapter](../runtime/bridges/camera/README.md#s26-ultra-logical-photo-and-video)
+  qualifies stock zoom layouts against the four-optic profile and caps the terminal
+  zoom bound without treating it as another lens.
 - **Registry.** A [native refresh](port-handoff/fwprep.md) clears stale mobile and
   SystemGroup MobileGestalt caches once. Cache-only migration preserves valid custom
   V54 services and subsequently regenerated caches.
@@ -109,7 +114,9 @@ There is no embedded JPEG or second photo.
    parallel vImage or software strips. Devices without compatible RAW use Android YUV.
 3. Match the render acknowledgement and physical lens to a new Photos file. Camera
    encodes the processed still. This path supplies neither Apple ProRAW nor Neural
-   Engine processing.
+   Engine processing. For bounded S26 Ultra still profiles, preparation disables
+   unsupported app-visible RAW and high-resolution Quadra flags, including nested
+   overrides, while retaining passive Fig RAW descriptors for graph compatibility.
 
 On SM-S928B 24C69, an earlier session saved JPEGs from all five routes. A later run
 logged `RAW16 guest render ok (Apple CIRAWFilter)` twice on ultrawide and once on wide.

@@ -6,6 +6,24 @@ twice on ultrawide and once on wide. The 3× stream configured RAW16 only.
 5× and front RAW rendering and **all post-RAW saves** remain unverified.
 See [HAL IDs, fixed apertures, dimensions and EXIF](port-handoff/rear-hal.md).
 
+## S26 Ultra follow-up
+
+Keep inspection separate from handset acceptance. Check the [matched camera kit](build/v54.md#updating-native-v54-camera-support)
+and [logical capture and shared transport](../runtime/bridges/camera/README.md#s26-ultra-logical-photo-and-video).
+
+- Check Photo and Video at 0.6×, 1×, 3× and 5×, including entering Video
+  from a non-Wide lens. Verify the frame-correlated physical role, applied
+  zoom, uninterrupted logical session and one saved still per shutter.
+- Test qualified 1080p and 4K 24/30/60 modes with saved movies, video PTS,
+  encoder errors, preview continuity, audio and stop→record. Neither the
+  picker nor a successful HAL configuration proves sustained cadence.
+  Prior handset 4K60 recordings were below 60 FPS; the current 24 FPS and
+  transport changes require fresh handset qualification. HFR is separate.
+- Verify mandatory shared NV12 leases for preview and processed stills
+  (including video snapshots) and no inline fallback. RAW16 sensor records
+  are separate. Check unsupported RAW/Quadra controls remain hidden on
+  bounded still profiles.
+
 ## Next phone session
 
 1. With One UI active, compare `oneios-tool phone camera-modes` and

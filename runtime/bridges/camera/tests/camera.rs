@@ -44,6 +44,37 @@ fn inventory_stdout_contains_only_assigned_lenses_and_requires_explicit_mock() {
     }
 }
 
+#[test]
+fn private_video_spawn_and_default_both_allocate_the_primary_only_ring() {
+    use onecamera::msg::{self, Kind, Msg};
+    use onecamera::ring::RingReader;
+    use onecamera::spawn::{reap_graceful, spawn_camera_with_fd3};
+    use std::os::fd::{AsFd, AsRawFd};
+
+    // Exercise the actual helper HELLO descriptor using its mock camera.
+    // The supported PRIVATE Video setting and the default both allocate only the primary ring.
+    for video in [true, false] {
+        let (host, helper) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let pid = spawn_camera_with_fd3(HELPER, &["3", "test"], helper.as_fd(), video).unwrap();
+        drop(helper);
+        let mut poll = libc::pollfd { fd: host.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut packet = [0; std::mem::size_of::<Msg>()];
+        // SAFETY: poll points to one initialized live descriptor; timeout is finite.
+        let got = if unsafe { libc::poll(&mut poll, 1, 5000) } > 0 {
+            msg::recv(host.as_fd(), &mut packet).ok()
+        } else {
+            None
+        };
+        drop(host);
+        reap_graceful(pid, Duration::from_millis(200), Duration::from_millis(200));
+        let (n, fd) = got.expect("helper HELLO");
+        assert_eq!(n, std::mem::size_of::<Msg>());
+        assert_eq!(Kind::from_wire(Msg::read_from(&packet).kind), Some(Kind::Hello));
+        let ring = RingReader::attach(fd.expect("HELLO ring descriptor")).unwrap();
+        assert_eq!(ring.slot_bytes(), CAM_HELPER_PREVIEW_BYTES_MAX);
+    }
+}
+
 fn nap(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }

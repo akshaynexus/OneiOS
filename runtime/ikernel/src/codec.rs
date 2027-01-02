@@ -23,7 +23,7 @@
 //!   invalidates GPU caches and bumps `kStSeed`. `Dpba`/`Epba`/`TEsa` align rows and planes to
 //!   `gpu::surface_row_alignment().max(64)` (256 bytes on `reims-vgpu`) so `RgfxIOSurface::placeInPlace()` hits
 //!   its zero-copy fast path for 360p/480p/720p/1080p/4K streams.
-//! - Event-driven throughout (`poll(2)` + `eventfd` + `Condvar`, zero `sleep`, zero polling loops, zero
+//! - Event-driven (`poll(2)` + `eventfd` + `Condvar`; bounded head-progress checks only during encoder backpressure, zero
 //!   realtime threads). Selector 3 never waits on a guest reply (`VideoToolboxParavirtualizationSupport` holds
 //!   its transport lock across selector 3).
 
@@ -31,7 +31,7 @@ use core::ffi::{c_char, c_void, CStr};
 use core::mem::{size_of, zeroed};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -102,6 +102,12 @@ pub const OCDC_MAGIC: [u8; 4] = *b"OCDC";
 pub const OCDC_VERSION: u32 = 1;
 pub const OCDC_HEADER_LEN: usize = 16;
 pub const OCDC_MAX_PAYLOAD: usize = 32 << 20;
+// Bound allocations retained by the socket writer under 4K encoder pressure.
+const ENCODE_TX_BUDGET: usize = 64 << 20;
+// Only large native Camera recording packets get a short, non-renewable
+// grace on a saturated queue; never extend it to a second frame interval.
+const CAMERA_RAW_TX_MIN: usize = 3840 * 2160 * 3 / 2;
+const CAMERA_RAW_TX_GRACE: Duration = Duration::from_millis(16);
 
 pub const MSG_HELLO: u16 = 0x0001;
 pub const MSG_OPEN: u16 = 0x0002;
@@ -2438,13 +2444,19 @@ impl Drop for ReadonlyPool {
 
 // ---- `IOSharedDataQueue` Transport (matches `iokit.rs:3626` & `DroidVMVTParavirt.cpp`) ---------------------
 
+#[derive(Default)]
 struct GuestQueue {
     queue_addr: u64,
     notify_port: u32,
+    pending: VecDeque<Vec<u8>>,
+    pending_bytes: usize,
+    published: u64,
+    awaiting_output: BTreeSet<([u8; 16], u64)>,
+    finish_slots: BTreeMap<([u8; 16], u64), u32>,
 }
 
 impl GuestQueue {
-    fn enqueue(&self, data: &[u8]) -> bool {
+    fn write_one(&self, data: &[u8]) -> bool {
         if self.queue_addr == 0 || self.notify_port == 0 || data.is_empty() || data.len() > MAX_GUEST_MESSAGE {
             return false;
         }
@@ -2458,6 +2470,9 @@ impl GuestQueue {
         };
         let head = head_slot.load(Ordering::Acquire);
         let tail = tail_slot.load(Ordering::Acquire);
+        if head > QUEUE_CAPACITY || tail > QUEUE_CAPACITY {
+            return false;
+        }
         let new_tail = if tail >= head {
             if tail + entry <= QUEUE_CAPACITY {
                 unsafe {
@@ -2487,12 +2502,16 @@ impl GuestQueue {
             return false;
         };
         tail_slot.store(new_tail, Ordering::SeqCst);
-        if tail == head_slot.load(Ordering::SeqCst) {
+        if tail == head || tail == head_slot.load(Ordering::SeqCst) {
             host_bridge::notify_port(self.notify_port);
         }
         true
     }
 }
+
+#[path = "codec/delivery.rs"]
+mod delivery;
+use delivery::DeliveryStats;
 
 // ---- Session & Client Runtime State ------------------------------------------------------------------------
 
@@ -2531,8 +2550,16 @@ struct EncodeFrameItem {
     area_h: u32,
 }
 
+#[derive(Default)]
 struct SessionShared {
     stopping: bool,
+    encoder_fault: Option<i32>,
+    // The host is no longer owned after an incomplete finish. Only a fresh
+    // session may accept another input; keep hard codec errors non-retryable.
+    reopen_after_timeout: bool,
+    // True while the worker owns an event outside the shared lock.
+    encoder_working: bool,
+    space_epoch: u64,
     events: VecDeque<SessionEvent>,
     outstanding: Vec<i64>,
     given_at: HashMap<i64, Instant>,
@@ -2546,6 +2573,32 @@ struct SessionShared {
 }
 
 impl SessionShared {
+    fn fail_encoder(&mut self, err: i32) -> bool {
+        if self.encoder_fault.is_some() {
+            return false;
+        }
+        let err = if err == 0 { VT_ENCODER_MALFUNCTION } else { err };
+        self.encoder_fault = Some(err);
+        self.events.push_front(SessionEvent::EncodeError(err));
+        true
+    }
+
+    /// Remove earlier fed inputs and all accepted-but-unfed inputs from this
+    /// fatal epoch. Leave finish requests intact for their reserved statuses.
+    fn failed_encode_inputs(&mut self) -> Vec<EncodeFrameItem> {
+        let mut failed: Vec<_> = self.enc_frames.drain(..).collect();
+        let mut retained = VecDeque::new();
+        while let Some(ev) = self.events.pop_front() {
+            match ev {
+                SessionEvent::EncodeFrame(item) => failed.push(item),
+                SessionEvent::EncodedPacket { .. } | SessionEvent::EncodeError(_) | SessionEvent::EncodeEos => {}
+                other => retained.push_back(other),
+            }
+        }
+        self.events = retained;
+        failed
+    }
+
     fn next_encode_event(&mut self) -> Option<SessionEvent> {
         if self.finish_req.is_none() {
             return self.events.pop_front();
@@ -2558,10 +2611,32 @@ impl SessionShared {
         self.events.remove(output)
     }
 
+    fn output_deadline(&self, normal: Instant) -> Instant {
+        self.finish_req
+            .map(|(_, _, t)| t)
+            .or_else(|| {
+                self.events.iter().find_map(|e| match e {
+                    SessionEvent::EncodeFinish { deadline, .. } => Some(*deadline),
+                    _ => None,
+                })
+            })
+            .map_or(normal, |finish| finish.min(normal))
+    }
+
+    fn accept_reply(&mut self, request: u64, reply: GuestReply) -> bool {
+        if request == 0 || self.awaited_request != request {
+            return false;
+        }
+        self.reply = Some(reply);
+        true
+    }
+
+    fn pending_encode_frames(&self) -> usize {
+        self.enc_frames.len() + self.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count()
+    }
+
     fn can_queue_encode(&self) -> bool {
-        !self.stopping
-            && self.enc_frames.len() + self.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count()
-                < 64
+        !self.stopping && self.encoder_fault.is_none() && self.pending_encode_frames() < 64
     }
 }
 
@@ -2575,7 +2650,7 @@ struct Session {
     coded_h: u32,
     output_sample_bytes: usize,
     ten_bit: bool,
-    encode_open_error: i32,
+    encode_open_error: Option<(u32, i32)>,
     properties: EncoderProperties,
     bitrate: u32,
     sync_interval: u32,
@@ -2585,13 +2660,13 @@ struct Session {
     parameters_sent: bool,
     config_record: Vec<u8>,
     host_session: u32,
-    next_host_req: AtomicU64,
+    next_host_req: Arc<AtomicU64>,
     shared: Arc<(Mutex<SessionShared>, Condvar)>,
     worker: Option<libc::pthread_t>,
 }
 
 impl Session {
-    fn new(codec: u32, encoder: bool) -> Self {
+    fn new(codec: u32, encoder: bool, next_host_req: Arc<AtomicU64>) -> Self {
         Self {
             codec,
             encoder,
@@ -2602,7 +2677,7 @@ impl Session {
             coded_h: 0,
             output_sample_bytes: 1,
             ten_bit: false,
-            encode_open_error: 0,
+            encode_open_error: None,
             properties: EncoderProperties::default(),
             bitrate: 0,
             sync_interval: u32::MAX,
@@ -2612,21 +2687,8 @@ impl Session {
             parameters_sent: false,
             config_record: Vec::new(),
             host_session: 0,
-            next_host_req: AtomicU64::new(100),
-            shared: Arc::new((
-                Mutex::new(SessionShared {
-                    stopping: false,
-                    events: VecDeque::new(),
-                    outstanding: Vec::new(),
-                    given_at: HashMap::new(),
-                    draining: false,
-                    finish_req: None,
-                    awaited_request: 0,
-                    reply: None,
-                    enc_frames: VecDeque::new(),
-                }),
-                Condvar::new(),
-            )),
+            next_host_req,
+            shared: Arc::default(),
             worker: None,
         }
     }
@@ -2637,6 +2699,7 @@ impl Session {
 }
 
 struct PendingOpen {
+    kind: u16,
     result: Option<(u32, i32, u32)>,
 }
 
@@ -2648,49 +2711,202 @@ struct LinkIo {
     // Owned packets and their partial-write offsets. Keep raw frames in the
     // strip workers' original allocation all the way to send(2).
     tx: Mutex<VecDeque<(Arc<Vec<u8>>, usize)>>,
+    // Only workers currently retrying admission are registered. The writer
+    // never holds tx or this map while taking a session lock to notify it.
+    tx_waiters: Mutex<HashMap<u32, Arc<(Mutex<SessionShared>, Condvar)>>>,
     next_tag: AtomicU32,
-    pending_opens: Mutex<HashMap<u32, Arc<(Mutex<PendingOpen>, Condvar)>>>,
+    pending_opens: Mutex<HashMap<u32, PendingOpen>>,
+    open_ready: Condvar,
     session_routes: Mutex<HashMap<u32, (bool, Arc<(Mutex<SessionShared>, Condvar)>)>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TxError {
+    DeadLink,
+    Cancelled,
+    Budget { resident_bytes: usize, attempted_bytes: usize },
+}
+
 impl LinkIo {
+    fn new(sock: OwnedFd, wake: OwnedFd) -> Self {
+        Self {
+            sock,
+            wake,
+            stop: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            tx: Mutex::new(VecDeque::new()),
+            tx_waiters: Mutex::new(HashMap::new()),
+            next_tag: AtomicU32::new(1),
+            pending_opens: Mutex::new(HashMap::new()),
+            open_ready: Condvar::new(),
+            session_routes: Mutex::new(HashMap::new()),
+        }
+    }
+
     fn send(&self, bytes: impl Into<Arc<Vec<u8>>>) -> bool {
+        self.enqueue_tx(bytes.into(), None).is_ok()
+    }
+
+    fn send_encode_frame(&self, packet: Arc<Vec<u8>>) -> Result<usize, TxError> {
+        self.enqueue_tx(packet, Some(ENCODE_TX_BUDGET))
+    }
+
+    // A retry is already a failed nonblocking admission. Try the same
+    // packet, not another allocation, only while the original deadline is
+    // live. Follow SessionShared -> tx lock order (also used by Drain).
+    fn retry_encode_frame(
+        &self,
+        session: u32,
+        shared: &Arc<(Mutex<SessionShared>, Condvar)>,
+        packet: &Arc<Vec<u8>>,
+        budget: usize,
+        deadline: Instant,
+        mut rejected: TxError,
+    ) -> Result<usize, TxError> {
+        if packet.capacity() > budget {
+            return Err(rejected);
+        }
+        self.tx_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(session, shared.clone());
+        let (lock, cv) = &**shared;
+        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = loop {
+            if self.dead.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                break Err(TxError::DeadLink);
+            }
+            if g.stopping || g.encoder_fault.is_some() {
+                break Err(TxError::Cancelled);
+            }
+            // A Finish may have arrived while packing or waiting for TX.
+            // Its existing absolute deadline can only shorten this wait.
+            let deadline = g.output_deadline(deadline);
+            let now = Instant::now();
+            if now >= deadline {
+                break Err(rejected);
+            }
+            match self.enqueue_tx_before(packet.clone(), Some(budget), Some(deadline)) {
+                Err(err @ TxError::Budget { .. }) => {
+                    if Instant::now() >= deadline {
+                        // Keep the original saturation evidence if the
+                        // capacity became available only after the deadline.
+                        break Err(rejected);
+                    }
+                    rejected = err;
+                }
+                other => break other,
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(rejected);
+            }
+            g = cv.wait_timeout(g, left).unwrap_or_else(PoisonError::into_inner).0;
+        };
+        drop(g);
+        self.tx_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&session);
+        result
+    }
+
+    fn wake_tx_waiters(&self) {
+        let waiting: Vec<_> =
+            self.tx_waiters.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
+        for shared in waiting {
+            let (lock, cv) = &*shared;
+            // The recheck and wait are both under this lock, so a capacity
+            // change between them cannot strand a worker until its timeout.
+            let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            cv.notify_all();
+        }
+    }
+
+    // Report charged queue size on budgeted admission; control sends don't
+    // need to sum the queue or compete with the raw-frame budget.
+    fn enqueue_tx(&self, bytes: Arc<Vec<u8>>, budget: Option<usize>) -> Result<usize, TxError> {
+        self.enqueue_tx_before(bytes, budget, None)
+    }
+
+    fn enqueue_tx_before(
+        &self,
+        bytes: Arc<Vec<u8>>,
+        budget: Option<usize>,
+        deadline: Option<Instant>,
+    ) -> Result<usize, TxError> {
         if self.dead.load(Ordering::Acquire) {
-            return false;
+            return Err(TxError::DeadLink);
         }
-        {
+        let charged = {
             let mut tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
-            tx.push_back((bytes.into(), 0));
-        }
+            if self.dead.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                return Err(TxError::DeadLink);
+            }
+            // Partial writes still own the whole allocation. Charge capacity,
+            // not remaining length. Stop/Close/control keep their FIFO position.
+            let charged = if let Some(limit) = budget {
+                let resident_bytes =
+                    tx.iter().fold(0usize, |total, (packet, _)| total.saturating_add(packet.capacity()));
+                let attempted_bytes = resident_bytes.saturating_add(bytes.capacity());
+                // A retry cannot admit after its deadline, even if it
+                // waited to acquire tx while the writer was sending.
+                if attempted_bytes > limit || deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(TxError::Budget { resident_bytes, attempted_bytes });
+                }
+                attempted_bytes
+            } else {
+                0
+            };
+            tx.push_back((bytes, 0));
+            charged
+        };
         wake_eventfd(self.wake.as_raw_fd());
-        true
+        Ok(charged)
+    }
+
+    // One lock owns both reply publication and waiter removal. A reply can
+    // neither fall between those actions nor be left in a detached waiter.
+    fn open_sync(&self, kind: u16, payload: &[u8], timeout: Duration) -> Option<(u32, i32, u32)> {
+        let mut pending = self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner);
+        // Never recycle tags on this connection: even a late reply has a unique owner.
+        let tag = self.next_tag.load(Ordering::Relaxed);
+        self.next_tag.store(tag.checked_add(1)?, Ordering::Relaxed);
+        pending.insert(tag, PendingOpen { kind, result: None });
+        if self.send(ocdc_message(kind, tag, payload)) {
+            pending = self
+                .open_ready
+                .wait_timeout_while(pending, timeout, |m| {
+                    m[&tag].result.is_none() && !self.dead.load(Ordering::Acquire)
+                })
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        pending.remove(&tag)?.result
+    }
+
+    fn opened(&self, tag: u32, kind: u16, sid: u32, err: i32, coding: u32) {
+        {
+            let mut pending = self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(w) = pending.get_mut(&tag).filter(|w| w.kind == kind) {
+                if w.result.is_none() {
+                    w.result = Some((sid, err, coding));
+                    self.open_ready.notify_all();
+                    return;
+                }
+                if w.result.is_some_and(|(owned, _, _)| owned == sid) {
+                    return;
+                }
+            }
+        }
+        if err == 0 && sid != 0 {
+            // Successful allocation but no caller to own it (e.g. a timeout).
+            let close = if kind == MSG_ENC_OPEN { MSG_ENC_CLOSE } else { MSG_CLOSE };
+            let _ = self.send(ocdc_message(close, sid, &[]));
+        }
     }
 
     fn open_decode_sync(&self, codec_idx: u32, width: u32, height: u32) -> (u32, i32) {
-        let tag = self.next_tag.fetch_add(1, Ordering::Relaxed).max(1);
-        let waiter = Arc::new((Mutex::new(PendingOpen { result: None }), Condvar::new()));
-        self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).insert(tag, waiter.clone());
         let mut payload = [0u8; 12];
         payload[0..4].copy_from_slice(&codec_idx.to_le_bytes());
         payload[4..8].copy_from_slice(&width.to_le_bytes());
         payload[8..12].copy_from_slice(&height.to_le_bytes());
-        if !self.send(ocdc_message(MSG_OPEN, tag, &payload)) {
-            self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
-            return (0, VT_MALFUNCTION);
-        }
-        let (lock, cv) = &*waiter;
-        let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while g.result.is_none() && !self.dead.load(Ordering::Acquire) {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-            let (ng, _) = cv.wait_timeout(g, rem).unwrap_or_else(PoisonError::into_inner);
-            g = ng;
-        }
-        self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
-        match g.result {
-            Some((sess, err, _)) => (sess, err),
-            None => (0, VT_MALFUNCTION),
-        }
+        let (sid, err, _) = self.open_sync(MSG_OPEN, &payload, HOST_WAIT_TIMEOUT).unwrap_or((0, VT_MALFUNCTION, 1));
+        (sid, err)
     }
 
     fn open_encode_sync(
@@ -2701,39 +2917,40 @@ impl LinkIo {
         height: u32,
         controls: EncoderControls,
     ) -> (u32, i32, u32) {
-        let tag = self.next_tag.fetch_add(1, Ordering::Relaxed).max(1);
-        let waiter = Arc::new((Mutex::new(PendingOpen { result: None }), Condvar::new()));
-        self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).insert(tag, waiter.clone());
         let mut payload = [0u8; 36];
         let EncoderControls { bitrate, fps, gop, mode } = controls;
         let fields = [codec_idx, fourcc, width, height, bitrate, gop, fps, mode, 2];
         for (i, v) in fields.into_iter().enumerate() {
             payload[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        if !self.send(ocdc_message(MSG_ENC_OPEN, tag, &payload)) {
-            self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
-            return (0, VT_ENCODER_MALFUNCTION, 1);
+        self.open_sync(MSG_ENC_OPEN, &payload, HOST_WAIT_TIMEOUT).unwrap_or((0, VT_ENCODER_MALFUNCTION, 1))
+    }
+
+    fn close_route(&self, sid: u32, epoch: &Arc<(Mutex<SessionShared>, Condvar)>) {
+        let route = {
+            let mut routes = self.session_routes.lock().unwrap_or_else(PoisonError::into_inner);
+            if !routes.get(&sid).is_some_and(|(_, owner)| Arc::ptr_eq(owner, epoch)) {
+                return;
+            }
+            routes.remove(&sid)
+        };
+        if let Some((encoder, _)) = route {
+            let kind = if encoder { MSG_ENC_CLOSE } else { MSG_CLOSE };
+            let _ = self.send(ocdc_message(kind, sid, &[]));
         }
-        let (lock, cv) = &*waiter;
-        let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while g.result.is_none() && !self.dead.load(Ordering::Acquire) {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-            let (ng, _) = cv.wait_timeout(g, rem).unwrap_or_else(PoisonError::into_inner);
-            g = ng;
-        }
-        self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
-        g.result.unwrap_or((0, VT_ENCODER_MALFUNCTION, 1))
     }
 
     fn wake_all_waiters(&self) {
-        self.dead.store(true, Ordering::Release);
-        let opens: Vec<_> =
-            self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
-        for w in opens {
-            let (lock, cv) = &*w;
-            let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            cv.notify_all();
+        {
+            // Serialize death with queue admission; never hold tx while
+            // waking a worker which may take tx under its session lock.
+            let _tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            self.dead.store(true, Ordering::Release);
+        }
+        self.wake_tx_waiters();
+        {
+            let _g = self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner);
+            self.open_ready.notify_all();
         }
         let routes: Vec<_> =
             self.session_routes.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
@@ -2784,6 +3001,7 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
         }
         if fds[1].revents & libc::POLLOUT != 0 {
             let mut tx = io.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut released = false;
             while let Some((packet, offset)) = tx.front_mut() {
                 let slice = &packet[*offset..];
                 // SAFETY: nonblocking send on valid socket.
@@ -2803,7 +3021,12 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
                 *offset += n as usize;
                 if *offset == packet.len() {
                     tx.pop_front();
+                    released = true;
                 }
+            }
+            drop(tx);
+            if released {
+                io.wake_tx_waiters();
             }
         }
         if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
@@ -2843,98 +3066,60 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
 }
 
 fn dispatch_host_message(io: &LinkIo, h: OcdcHeader, payload: &[u8]) {
-    match h.kind {
-        MSG_OPENED => {
-            if payload.len() >= 8 {
-                let tag = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                let err = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                if let Some(w) = io.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).get(&tag).cloned() {
-                    let (lock, cv) = &*w;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.result = Some((h.session, err, 1));
-                    cv.notify_all();
-                }
+    let event = match h.kind {
+        MSG_OPENED | MSG_ENC_OPENED => {
+            let encoder = h.kind == MSG_ENC_OPENED;
+            let bytes = if encoder { 12 } else { 8 };
+            if payload.len() >= bytes {
+                let tag = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                let err = i32::from_le_bytes(payload[4..8].try_into().unwrap());
+                let coding = if encoder { u32::from_le_bytes(payload[8..12].try_into().unwrap()) } else { 1 };
+                io.opened(tag, if encoder { MSG_ENC_OPEN } else { MSG_OPEN }, h.session, err, coding);
             }
-        }
-        MSG_ENC_OPENED => {
-            if payload.len() >= 12 {
-                let tag = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                let err = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                let coding = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                if let Some(w) = io.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).get(&tag).cloned() {
-                    let (lock, cv) = &*w;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.result = Some((h.session, err, coding));
-                    cv.notify_all();
-                }
-            }
+            return;
         }
         MSG_FRAME => {
-            if let Some(frame) = HostFrame::decode(payload) {
-                if let Some((_, shared)) =
-                    io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-                {
-                    let (lock, cv) = &*shared;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.events.push_back(SessionEvent::DecodedFrame(frame));
-                    cv.notify_all();
-                }
-            }
+            let Some(frame) = HostFrame::decode(payload) else { return };
+            SessionEvent::DecodedFrame(frame)
         }
-        MSG_EOS => {
-            if let Some((_, shared)) =
-                io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-            {
-                let (lock, cv) = &*shared;
-                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                g.events.push_back(SessionEvent::DecodeEos);
-                cv.notify_all();
-            }
+        MSG_EOS => SessionEvent::DecodeEos,
+        MSG_ENC_CODED if payload.len() >= 12 => {
+            let pts = i64::from_le_bytes(payload[..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            SessionEvent::EncodedPacket { pts, flags, data: payload[12..].to_vec() }
         }
-        MSG_ENC_CODED => {
-            if payload.len() >= 12 {
-                let pts = i64::from_le_bytes([
-                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], payload[7],
-                ]);
-                let flags = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                let data = payload[12..].to_vec();
-                if let Some((_, shared)) =
-                    io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-                {
-                    let (lock, cv) = &*shared;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.events.push_back(SessionEvent::EncodedPacket { pts, flags, data });
-                    cv.notify_all();
-                }
-            }
-        }
-        MSG_ENC_EOS => {
-            if let Some((_, shared)) =
-                io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-            {
-                let (lock, cv) = &*shared;
-                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                g.events.push_back(SessionEvent::EncodeEos);
-                cv.notify_all();
-            }
-        }
+        MSG_ENC_EOS => SessionEvent::EncodeEos,
         MSG_ENC_ERROR => {
-            let err = if payload.len() >= 4 {
-                i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-            } else {
-                VT_ENCODER_MALFUNCTION
-            };
-            if let Some((_, shared)) =
-                io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned()
-            {
-                let (lock, cv) = &*shared;
-                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                g.events.push_back(SessionEvent::EncodeError(err));
+            let err = payload.get(..4).map_or(VT_ENCODER_MALFUNCTION, |p| i32::from_le_bytes(p.try_into().unwrap()));
+            SessionEvent::EncodeError(err)
+        }
+        _ => return,
+    };
+    // Don't nest the route-map lock with a session lock. The cloned shared
+    // state belongs to the original epoch even if its route is retired here.
+    let route = io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).get(&h.session).cloned();
+    let Some((_, shared)) = route else { return };
+    let (lock, cv) = &*shared;
+    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    match event {
+        SessionEvent::EncodedPacket { .. } | SessionEvent::EncodeEos if g.encoder_fault.is_some() => return,
+        SessionEvent::EncodeEos => {
+            // Claim the explicit drain once, before the worker sees it.
+            if !g.draining {
+                return;
+            }
+            g.draining = false;
+        }
+        SessionEvent::EncodeError(err) => {
+            if g.fail_encoder(err) {
                 cv.notify_all();
             }
+            return;
         }
         _ => {}
     }
+    g.events.push_back(event);
+    cv.notify_all();
 }
 
 // ---- Per-Session Delivery Worker (Decode & Encode) ---------------------------------------------------------
@@ -2966,16 +3151,27 @@ fn wait_guest_reply(
         g.awaited_request = request_id;
         g.reply = None;
     }
-    if !enqueue_guest(queue, msg) {
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        g.awaited_request = 0;
-        return None;
-    }
     let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
+    let published_by = {
+        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.enqueue(msg).then(|| q.published + q.pending.len() as u64)
+    };
+    // Control callbacks can sit behind another session's admitted sample.
+    // Observe head progress here too, even when the guest omits selector 4.
     let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    while g.reply.is_none() && !g.stopping {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-        let (ng, _) = cv.wait_timeout(g, rem).unwrap_or_else(PoisonError::into_inner);
+    while let Some(ticket) = published_by {
+        if g.stopping || g.reply.is_some() {
+            break;
+        }
+        let limit = g.output_deadline(deadline);
+        let Some(remaining) = limit.checked_duration_since(Instant::now()) else { break };
+        let waiting = {
+            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.pump();
+            ticket > q.published
+        };
+        let wait = if waiting { remaining.min(Duration::from_millis(10)) } else { remaining };
+        let (ng, _) = cv.wait_timeout(g, wait).unwrap_or_else(PoisonError::into_inner);
         g = ng;
     }
     g.awaited_request = 0;
@@ -2983,9 +3179,10 @@ fn wait_guest_reply(
 }
 
 fn send_reply_status(queue: &Arc<Mutex<GuestQueue>>, msg_type: u32, uuid: &[u8; 16], request: u64, err: i32) {
-    let mut w = VtWriter::new(msg_type, FLAG_REPLY, uuid, request);
-    w.s32(cc(b",err"), err);
-    let _ = enqueue_guest(queue, &w.into_bytes());
+    let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+    if !q.enqueue_status(msg_type, uuid, request, err) {
+        host_bridge::log_line(&format!("codec: completion {msg_type:08x} could not queue (status {err})"));
+    }
 }
 
 fn emit_dropped_decode(arg: &DecodeWorkerArg, frame_id: i64) {
@@ -3130,6 +3327,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
 }
 
 struct EncodeWorkerArg {
+    camera_raw_tx_grace: bool,
     mirror_rate: Option<MirrorRate>,
     controls: EncoderControls,
     uuid: [u8; 16],
@@ -3197,10 +3395,20 @@ struct EncodedSample<'a> {
     picture: Option<avc::Picture>,
 }
 
-fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Result<EncodedSample<'_>, i32>) -> bool {
+fn emit_encoded_frame(
+    arg: &EncodeWorkerArg,
+    frame: &EncodeFrameItem,
+    sample: Result<EncodedSample<'_>, i32>,
+    stats: &mut DeliveryStats,
+) -> bool {
     let hevc = is_hevc(arg.codec);
     let avc_stream = !hevc && !arg.tiles;
     let error = sample.as_ref().err().copied().unwrap_or(0);
+    // Acknowledgement means only that the guest consumed the callback. A
+    // frame whose copy/pack/submit failed still makes its completion fail.
+    if error != 0 {
+        stats.mark_failed();
+    }
     let sbuf = if let Ok(EncodedSample { data, key, configuration, picture }) = sample {
         let mut a = AtomOut::new(data.len() + 2048);
         let top = a.begin(cc(b"sbuf"));
@@ -3272,43 +3480,159 @@ fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Re
     };
 
     let req = arg.next_req.fetch_add(1, Ordering::Relaxed);
-    let msg_type = if arg.tiles { cc(b"TEem") } else { cc(b"Eemt") };
-    let id_key = if arg.tiles { cc(b",til") } else { cc(b",frm") };
-    let mut sent = 0usize;
-    let mut first = true;
-    loop {
-        let room = if first { MAX_GUEST_MESSAGE - 48 - 24 - 20 - 20 - 32 - 16 } else { MAX_GUEST_MESSAGE - 48 - 16 };
-        let chunk = (sbuf.len() - sent).min(room);
-        let last = sent + chunk == sbuf.len();
-        let mut w = VtWriter::new(
-            msg_type,
-            if last { FLAG_HOST_REQUEST } else { FLAG_CONTINUATION },
-            &arg.uuid,
-            if last { req } else { 0 },
-        );
-        if first {
-            w.s64(id_key, frame.frame_id);
-            w.s32(cc(b",err"), error);
-            w.u32(cc(b",efl"), if error != 0 { 3 } else { 1 });
-            w.uuid(cc(b",uui"), &frame.uuid);
+    let accepted = delivery::send_sample(
+        &arg.shared,
+        &arg.queue,
+        &arg.uuid,
+        req,
+        frame.frame_id,
+        &frame.uuid,
+        arg.tiles,
+        error,
+        &sbuf,
+        HOST_WAIT_TIMEOUT,
+    );
+    match accepted {
+        Ok(()) if error == 0 => {
+            COUNTERS.record_encode_ok();
+            true
         }
-        if chunk > 0 {
-            w.para(cc(b",sbf"), cc(b"=sbf"), &sbuf[sent..sent + chunk]);
+        Ok(()) => false,
+        Err(cause) => {
+            stats.note(arg.host_session, frame.frame_id, sbuf.len(), cause);
+            false
         }
-        let msg = w.into_bytes();
-        sent += chunk;
-        first = false;
-        if last {
-            let reply = wait_guest_reply(&arg.shared, &arg.queue, req, &msg);
-            if error == 0 && reply.is_some_and(|r| r.error == 0) {
-                COUNTERS.record_encode_ok();
-                return true;
+    }
+}
+
+/// Session-local, constant-size diagnostics. Link admission does not prove
+/// helper acceptance: xnuhost reports the host's fed count independently.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct EncodeFrameStats {
+    queued_to_host_link: u64,
+    pts_invalid: u64,
+    surface_access_failed: u64,
+    surface_pack_failed: u64,
+    raw_tx_budget: u64,
+    raw_tx_dead: u64,
+    raw_tx_wait_recovered: u64,
+    raw_tx_wait_timed_out: u64,
+    raw_tx_wait_cancelled: u64,
+    control_tx_dead: u64,
+    raw_tx_resident_peak_bytes: usize,
+    raw_tx_rejected_peak_bytes: usize,
+    host_fault_frames: u64,
+    finish_timeout_frames: u64,
+    eos_unreturned_frames: u64,
+    output_description_failed: u64,
+    output_delivery_failed: u64,
+    finish_ok: u64,
+    finish_error: u64,
+    last_finish_error: Option<i32>,
+}
+
+// A successful retry consumed the grace, too: a stream holding the queue
+// continuously full cannot wait once per frame indefinitely. Only a later
+// *immediate* admission demonstrates progress without spending more grace.
+#[derive(Default)]
+struct RawTxBurst {
+    waited: bool,
+}
+
+impl RawTxBurst {
+    fn should_retry(&mut self, immediate: &Result<usize, TxError>) -> bool {
+        match immediate {
+            Ok(_) => {
+                self.waited = false;
+                false
             }
-            return false;
+            Err(TxError::Budget { .. }) if !self.waited => {
+                self.waited = true;
+                true
+            }
+            _ => false,
         }
-        if !enqueue_guest(&arg.queue, &msg) {
-            return false;
+    }
+}
+
+impl EncodeFrameStats {
+    fn note_surface(&mut self, copied: Option<bool>) -> bool {
+        match copied {
+            Some(true) => true,
+            Some(false) => {
+                self.surface_pack_failed += 1;
+                false
+            }
+            None => {
+                self.surface_access_failed += 1;
+                false
+            }
         }
+    }
+
+    fn note_feed(&mut self, sent: Result<usize, TxError>) -> bool {
+        match sent {
+            Ok(charged) => {
+                self.queued_to_host_link += 1;
+                self.raw_tx_resident_peak_bytes = self.raw_tx_resident_peak_bytes.max(charged);
+                true
+            }
+            Err(TxError::Budget { resident_bytes, attempted_bytes }) => {
+                self.raw_tx_budget += 1;
+                self.raw_tx_resident_peak_bytes = self.raw_tx_resident_peak_bytes.max(resident_bytes);
+                self.raw_tx_rejected_peak_bytes = self.raw_tx_rejected_peak_bytes.max(attempted_bytes);
+                false
+            }
+            Err(TxError::DeadLink) => {
+                self.raw_tx_dead += 1;
+                false
+            }
+            Err(TxError::Cancelled) => false,
+        }
+    }
+
+    fn note_pressure_wait(&mut self, resident_bytes: usize, result: &Result<usize, TxError>) {
+        self.raw_tx_resident_peak_bytes = self.raw_tx_resident_peak_bytes.max(resident_bytes);
+        match result {
+            Ok(_) => self.raw_tx_wait_recovered += 1,
+            Err(TxError::Budget { .. }) => self.raw_tx_wait_timed_out += 1,
+            Err(TxError::Cancelled | TxError::DeadLink) => self.raw_tx_wait_cancelled += 1,
+        }
+    }
+
+    fn note_finish(&mut self, status: i32) {
+        if status == 0 {
+            self.finish_ok += 1;
+        } else {
+            self.finish_error += 1;
+            self.last_finish_error = Some(status);
+        }
+    }
+
+    // log_line has a fixed 320-byte buffer. Use separate compact records so
+    // the high-water and finish counters are not lost to silent truncation.
+    fn summary(&self, session: u32, pending: usize) -> [String; 4] {
+        [
+            format!(
+                "encode session {session} closed: input queued_to_host_link={} pts_invalid={} surface_access_failed={} surface_pack_failed={} raw_tx_budget={} raw_tx_dead={} control_tx_dead={}",
+                self.queued_to_host_link, self.pts_invalid, self.surface_access_failed, self.surface_pack_failed,
+                self.raw_tx_budget, self.raw_tx_dead, self.control_tx_dead,
+            ),
+            format!(
+                "encode session {session} closed: output paths host_fault_frames={} finish_timeout_frames={} eos_unreturned_frames={} output_description_failed={} output_delivery_failed={}",
+                self.host_fault_frames, self.finish_timeout_frames, self.eos_unreturned_frames,
+                self.output_description_failed, self.output_delivery_failed,
+            ),
+            format!(
+                "encode session {session} closed: raw_tx_resident_peak_bytes={} raw_tx_rejected_peak_bytes={} finish_ok={} finish_error={} last_finish_error={:?} pending_on_close={pending}",
+                self.raw_tx_resident_peak_bytes, self.raw_tx_rejected_peak_bytes, self.finish_ok, self.finish_error,
+                self.last_finish_error,
+            ),
+            format!(
+                "encode session {session} closed: raw_tx_wait_recovered={} raw_tx_wait_timed_out={} raw_tx_wait_cancelled={}",
+                self.raw_tx_wait_recovered, self.raw_tx_wait_timed_out, self.raw_tx_wait_cancelled,
+            ),
+        ]
     }
 }
 
@@ -3338,44 +3662,78 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     let mut restores = 0u64;
     let mut drain_at = Instant::now();
     // Count acknowledgements and IDR slices separately from helper output (which includes config packets).
-    let (mut delivered, mut idrs, mut failed) = (0u64, 0u64, 0u64);
+    let (mut delivered, mut idrs, mut parsed_idrs, mut failed) = (0u64, 0u64, 0u64, 0u64);
+    let mut delivery_stats = DeliveryStats::default();
+    let mut frame_stats = EncodeFrameStats::default();
+    let mut raw_tx_burst = RawTxBurst::default();
 
     loop {
         let ev = {
             let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            g.encoder_working = false;
             loop {
                 if g.stopping {
+                    let pending_on_close = g.pending_encode_frames();
                     drop(g);
                     host_bridge::log_line(&format!(
-                        "encode session {} closed: delivered {delivered}, IDR {idrs}, failed {failed}, AVC DPB {snapshots}, restores {restores}, final bps {bitrate}",
+                        "encode session {} closed: delivered {delivered}, IDR {idrs}, failed {failed}, AVC DPB {snapshots}, restores {restores}, final bps {bitrate}; parsed IDR {parsed_idrs}, guest output: {delivery_stats:?}",
                         arg.host_session
                     ));
+                    for line in frame_stats.summary(arg.host_session, pending_on_close) {
+                        host_bridge::log_line(&line);
+                    }
                     return ptr::null_mut();
                 }
                 if let Some(ev) = g.next_encode_event() {
+                    g.encoder_working = true;
                     break ev;
                 }
                 if let Some((msg_type, req_id, deadline)) = g.finish_req {
                     let now = Instant::now();
                     let complete = !g.draining && g.enc_frames.is_empty();
                     if complete || now >= deadline {
-                        let status = if complete { 0 } else { VT_ENCODER_MALFUNCTION };
+                        let failed_epoch = delivery_stats.take_failed();
+                        let status = g.encoder_fault.unwrap_or_else(|| {
+                            if complete && !failed_epoch {
+                                0
+                            } else {
+                                VT_ENCODER_MALFUNCTION
+                            }
+                        });
                         request_sync |= !complete;
-                        let remaining: Vec<_> = g.enc_frames.drain(..).collect();
+                        let remaining = if complete {
+                            Vec::new()
+                        } else {
+                            // An uncertain drain (or outstanding inputs) cannot be
+                            // reused. Fence intake under this lock *before* close or
+                            // callbacks. Accepted items still get exactly one error.
+                            g.encoder_fault.get_or_insert(VT_ENCODER_MALFUNCTION);
+                            g.reopen_after_timeout = true;
+                            g.failed_encode_inputs()
+                        };
                         g.finish_req = None;
                         g.draining = false;
+                        g.encoder_working = true;
                         drop(g);
+                        if !complete {
+                            arg.io.close_route(arg.host_session, &arg.shared);
+                        }
+                        frame_stats.finish_timeout_frames += remaining.len() as u64;
                         for f in &remaining {
                             failed += 1;
-                            emit_encoded_frame(&arg, f, Err(VT_ENCODER_MALFUNCTION));
+                            delivery::queue_frame_error(&arg, f, VT_ENCODER_MALFUNCTION);
                         }
+                        frame_stats.note_finish(status);
                         send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, status);
                         g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        g.encoder_working = false;
                         continue;
                     }
                     if !g.draining && now >= drain_at {
                         g.draining = true;
                         if !arg.io.send(ocdc_message(MSG_ENC_DRAIN, arg.host_session, &[])) {
+                            frame_stats.control_tx_dead += 1;
+                            g.encoder_working = true;
                             break SessionEvent::EncodeError(VT_ENCODER_MALFUNCTION);
                         }
                     }
@@ -3384,13 +3742,34 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     let (ng, _) = cv.wait_timeout(g, rem).unwrap_or_else(PoisonError::into_inner);
                     g = ng;
                 } else {
-                    g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+                    // A slow reader may move its head without selector 4 after the
+                    // ACK deadline. Finish pumping the already-accepted suffix.
+                    let pending = {
+                        let mut q = arg.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        q.pump();
+                        !q.pending.is_empty()
+                    };
+                    g = if pending {
+                        cv.wait_timeout(g, Duration::from_millis(128)).unwrap_or_else(PoisonError::into_inner).0
+                    } else {
+                        cv.wait(g).unwrap_or_else(PoisonError::into_inner)
+                    };
                 }
             }
         };
 
         match ev {
             SessionEvent::EncodeFrame(mut item) => {
+                // A frame may have obtained its synchronous submit reply
+                // just before dispatch_host_message marked this epoch failed.
+                let fault = lock.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault;
+                if let Some(err) = fault {
+                    failed += 1;
+                    frame_stats.host_fault_frames += 1;
+                    delivery_stats.mark_failed();
+                    delivery::queue_frame_error(&arg, &item, err);
+                    continue;
+                }
                 let frame_now = if arg.codec == FTVC {
                     let now = Instant::now();
                     let elapsed_us = last_frame_at.map_or(1_000_000 / i64::from(display::FPS), |prev| {
@@ -3398,7 +3777,8 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     });
                     let Some(pts) = display::next_pts_us(last_pts_us.unwrap_or(0), elapsed_us) else {
                         failed += 1;
-                        emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
+                        frame_stats.pts_invalid += 1;
+                        emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR), &mut delivery_stats);
                         continue;
                     };
                     item.host_pts_us = pts;
@@ -3407,7 +3787,8 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     if !arg.tiles {
                         let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
                             failed += 1;
-                            emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
+                            frame_stats.pts_invalid += 1;
+                            emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR), &mut delivery_stats);
                             continue;
                         };
                         item.host_pts_us = pts;
@@ -3451,11 +3832,10 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         item.area_w,
                         item.area_h,
                     )
-                })
-                .unwrap_or(false);
-                if !copied {
+                });
+                if !frame_stats.note_surface(copied) {
                     failed += 1;
-                    emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION));
+                    emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION), &mut delivery_stats);
                     continue;
                 }
                 // Keep a live bitrate change behind frames queued with the previous rate.
@@ -3465,12 +3845,45 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 if item.bitrate != 0 && item.bitrate != bitrate {
                     if !arg.io.send(ocdc_message(MSG_ENC_SET_BITRATE, arg.host_session, &item.bitrate.to_le_bytes())) {
                         failed += 1;
-                        emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION));
+                        frame_stats.control_tx_dead += 1;
+                        emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION), &mut delivery_stats);
                         continue;
                     }
                     bitrate = item.bitrate;
                 }
-                if arg.io.send(packet.clone()) {
+                // The failure event may have arrived while copying pixels.
+                let fault = lock.lock().unwrap_or_else(PoisonError::into_inner).encoder_fault;
+                if let Some(err) = fault {
+                    failed += 1;
+                    frame_stats.host_fault_frames += 1;
+                    delivery_stats.mark_failed();
+                    delivery::queue_frame_error(&arg, &item, err);
+                    continue;
+                }
+                let mut sent = arg.io.send_encode_frame(packet.clone());
+                let mut pressure_cancelled = false;
+                if arg.camera_raw_tx_grace
+                    && raw_size >= CAMERA_RAW_TX_MIN
+                    && arg.controls.fps > 0
+                    && raw_tx_burst.should_retry(&sent)
+                {
+                    if let Err(TxError::Budget { resident_bytes, attempted_bytes }) = sent {
+                        let grace =
+                            CAMERA_RAW_TX_GRACE.min(Duration::from_nanos(1_000_000_000 / u64::from(arg.controls.fps)));
+                        let rejected = TxError::Budget { resident_bytes, attempted_bytes };
+                        sent = arg.io.retry_encode_frame(
+                            arg.host_session,
+                            &arg.shared,
+                            &packet,
+                            ENCODE_TX_BUDGET,
+                            Instant::now() + grace,
+                            rejected,
+                        );
+                        frame_stats.note_pressure_wait(resident_bytes, &sent);
+                        pressure_cancelled = matches!(sent, Err(TxError::Cancelled | TxError::DeadLink));
+                    }
+                }
+                if frame_stats.note_feed(sent) {
                     since_sync = if flags != 0 { 1 } else { since_sync.saturating_add(1) };
                     if restore {
                         pending_restore = Some(item.host_pts_us);
@@ -3484,8 +3897,29 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     // This worker consumes the reply event only after recording the frame.
                     lock.lock().unwrap_or_else(PoisonError::into_inner).enc_frames.push_back(item);
                 } else {
+                    // The raw frame was never queued; finish reports failure
+                    // rather than silently losing a sample under backpressure.
                     failed += 1;
-                    emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION));
+                    request_sync = true;
+                    if pressure_cancelled {
+                        // This retry ended because the epoch or link stopped.
+                        // Never block on an ACK during teardown or a terminal
+                        // fault. Emit one negative callback only if the epoch
+                        // has not yet entered stopping, just like other faults.
+                        delivery_stats.mark_failed();
+                        let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        let stopped = g.stopping;
+                        let fault = g.encoder_fault;
+                        drop(g);
+                        if fault.is_some() {
+                            frame_stats.host_fault_frames += 1;
+                        }
+                        if !stopped {
+                            delivery::queue_frame_error(&arg, &item, fault.unwrap_or(VT_ENCODER_MALFUNCTION));
+                        }
+                    } else {
+                        emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION), &mut delivery_stats);
+                    }
                 }
             }
             SessionEvent::EncodedPacket { pts, flags, data } => {
@@ -3571,6 +4005,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         g.enc_frames.iter().position(|f| f.host_pts_us == pts).and_then(|pos| g.enc_frames.remove(pos))
                     };
                     if let Some(frame) = matched {
+                        parsed_idrs += u64::from(idr);
                         if frame.airplay_flags {
                             // The receiver strips a flags byte from the last NAL.
                             // Include it in that NAL's length or it strips picture
@@ -3590,7 +4025,8 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                                 Ok(record) => configuration = record,
                                 Err(err) => {
                                     failed += 1;
-                                    emit_encoded_frame(&arg, &frame, Err(err));
+                                    frame_stats.output_description_failed += 1;
+                                    emit_encoded_frame(&arg, &frame, Err(err), &mut delivery_stats);
                                     request_sync = true;
                                     continue;
                                 }
@@ -3613,12 +4049,13 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                             key,
                             configuration: (hevc || arg.tiles || !described).then_some(configuration.as_slice()),
                         };
-                        if emit_encoded_frame(&arg, &frame, Ok(sample)) {
+                        if emit_encoded_frame(&arg, &frame, Ok(sample), &mut delivery_stats) {
                             described = true;
                             delivered += 1;
                             idrs += u64::from(idr);
                         } else {
                             failed += 1;
+                            frame_stats.output_delivery_failed += 1;
                             request_sync = true;
                         }
                     }
@@ -3644,16 +4081,40 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 let pending = {
                     let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     g.draining = false;
-                    let remaining: Vec<_> = g.enc_frames.drain(..).collect();
+                    let remaining = if status != 0 {
+                        // Local transport failures and async helper failures
+                        // both invalidate this encoder until an explicit restart.
+                        g.encoder_fault = Some(status);
+                        g.failed_encode_inputs()
+                    } else {
+                        // Ordinary EOS is a valid restart boundary. Do not
+                        // discard frames queued after the finish request.
+                        g.enc_frames.drain(..).collect()
+                    };
                     let fin = g.finish_req.take();
                     (remaining, fin)
                 };
+                if status != 0 || !pending.0.is_empty() {
+                    delivery_stats.mark_failed();
+                }
+                if status == 0 {
+                    frame_stats.eos_unreturned_frames += pending.0.len() as u64;
+                } else {
+                    frame_stats.host_fault_frames += pending.0.len() as u64;
+                }
                 for f in &pending.0 {
                     failed += 1;
-                    emit_encoded_frame(&arg, f, Err(err_code));
+                    delivery::queue_frame_error(&arg, f, err_code);
                 }
                 if let Some((msg_type, req_id, _)) = pending.1 {
-                    send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, status);
+                    let failed_output = delivery_stats.take_failed();
+                    let finish_status = if status == 0 && (failed_output || !pending.0.is_empty()) {
+                        VT_ENCODER_MALFUNCTION
+                    } else {
+                        status
+                    };
+                    frame_stats.note_finish(finish_status);
+                    send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, finish_status);
                 }
             }
             _ => {}
@@ -3664,6 +4125,8 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
 // ---- Per-Client State (`AppleVideoToolboxParavirtualizationUserClient`) ------------------------------------
 
 struct Client {
+    next_callback: Arc<AtomicU64>,
+    submit_reply_lost: bool,
     send_addr: u64,
     send_cap: u64,
     queue: Arc<Mutex<GuestQueue>>,
@@ -3713,16 +4176,7 @@ impl Client {
             return Err(kIOReturnError);
         }
         let wake = make_eventfd().ok_or(kIOReturnNoMemory)?;
-        let io = Arc::new(LinkIo {
-            sock,
-            wake,
-            stop: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
-            tx: Mutex::new(VecDeque::new()),
-            next_tag: AtomicU32::new(1),
-            pending_opens: Mutex::new(HashMap::new()),
-            session_routes: Mutex::new(HashMap::new()),
-        });
+        let io = Arc::new(LinkIo::new(sock, wake));
         let arg = Box::into_raw(Box::new(IoThreadArg { io: io.clone() }));
         let Some(io_thread) = host_bridge::spawn_host_thread(io_thread_entry, arg.cast()) else {
             // SAFETY: thread failed to spawn; reclaim boxed argument.
@@ -3732,9 +4186,11 @@ impl Client {
             return Err(kIOReturnNoMemory);
         };
         Ok(Self {
+            next_callback: Arc::new(AtomicU64::new(100)),
+            submit_reply_lost: false,
             send_addr: 0,
             send_cap: 0,
-            queue: Arc::new(Mutex::new(GuestQueue { queue_addr: 0, notify_port: 0 })),
+            queue: Arc::default(),
             decode_codecs,
             encode_codecs,
             avconferenced: sender == c"/usr/libexec/avconferenced",
@@ -3787,10 +4243,38 @@ impl Client {
         enqueue_guest(&self.queue, msg)
     }
 
-    fn reply_status(&self, h: &VtHeader, err: i32) {
+    fn reply_status(&self, h: &VtHeader, err: i32) -> bool {
         let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
         w.s32(cc(b",err"), err);
-        let _ = self.send_guest(&w.into_bytes());
+        self.send_guest(&w.into_bytes())
+    }
+
+    /// Called under the client's selector lock: never wait for a guest ACK
+    /// here (the ACK arrives through another selector of the same client).
+    /// Instead keep the old encoder fully operational until the guest retries
+    /// with no pending inputs, callbacks or completion requests.
+    fn retire_encoder(io: &Arc<LinkIo>, queue: &Arc<Mutex<GuestQueue>>, s: &mut Session, uuid: &[u8; 16]) -> bool {
+        {
+            let mut g = s.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.encoder_working
+                || !g.enc_frames.is_empty()
+                || !g.events.is_empty()
+                || g.draining
+                || g.awaited_request != 0
+                || g.finish_req.is_some()
+                || q.has_output(uuid)
+                || q.has_finish(uuid)
+            {
+                return false;
+            }
+            // Freeze the idle epoch while owning the lock used by the worker.
+            // No worker may publish a late callback once this check succeeds.
+            g.stopping = true;
+            s.shared.1.notify_all();
+        }
+        Self::teardown_session(io, s);
+        true
     }
 
     fn teardown_session(io: &Arc<LinkIo>, s: &mut Session) {
@@ -3806,21 +4290,11 @@ impl Client {
         if s.host_session != 0 {
             let sid = s.host_session;
             s.host_session = 0;
-            io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).remove(&sid);
-            let close_kind = if s.encoder { MSG_ENC_CLOSE } else { MSG_CLOSE };
-            let _ = io.send(ocdc_message(close_kind, sid, &[]));
+            io.close_route(sid, &s.shared);
         }
-        let (lock, _) = &*s.shared;
-        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        g.stopping = false;
-        g.events.clear();
-        g.outstanding.clear();
-        g.given_at.clear();
-        g.enc_frames.clear();
-        g.draining = false;
-        g.finish_req = None;
-        g.awaited_request = 0;
-        g.reply = None;
+        // A dispatcher that already looked up the removed route can still
+        // have a reference to that epoch. Never clear/reuse it for a reopen.
+        s.shared = Arc::default();
     }
 
     fn shutdown(&mut self) {
@@ -3851,6 +4325,10 @@ impl Client {
 
         // Guest reply to a host-initiated request (Dbuf, Demt, Efds, Eemt, TEcd, TEem).
         if h.flags & FLAG_GUEST_REPLY != 0 {
+            if h.msg_type == cc(b"Eemt") || h.msg_type == cc(b"TEem") {
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                q.ack_output(&h.uuid, h.request);
+            }
             if let Some(s) = self.sessions.get(&h.uuid) {
                 let err = param_s32(msg, cc(b",err")).unwrap_or(0);
                 let mut reply_uuid = [0u8; 16];
@@ -3865,8 +4343,7 @@ impl Client {
                 }
                 let (lock, cv) = &*s.shared;
                 let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                if g.awaited_request == h.request {
-                    g.reply = Some(GuestReply { error: err, uuid: reply_uuid, surface_id: surf });
+                if g.accept_reply(h.request, GuestReply { error: err, uuid: reply_uuid, surface_id: surf }) {
                     cv.notify_all();
                 }
             }
@@ -3935,6 +4412,7 @@ impl Client {
             x if x == cc(b"dinv") || x == cc(b"einv") => {
                 if let Some(s) = self.sessions.get_mut(&h.uuid) {
                     Self::teardown_session(&self.io, s);
+                    self.queue.lock().unwrap_or_else(PoisonError::into_inner).cancel_finishes(&h.uuid);
                     if s.encoder {
                         s.width = 0;
                         s.height = 0;
@@ -3945,6 +4423,7 @@ impl Client {
             x if x == cc(b"-dec") || x == cc(b"-enc") => {
                 if let Some(mut s) = self.sessions.remove(&h.uuid) {
                     Self::teardown_session(&self.io, &mut s);
+                    self.queue.lock().unwrap_or_else(PoisonError::into_inner).cancel_finishes(&h.uuid);
                 }
             }
             x if x == cc(b"esta") => {
@@ -3959,29 +4438,23 @@ impl Client {
                 let ok = self.sessions.get(&h.uuid).is_some_and(|s| s.encoder && s.tiles);
                 self.reply_status(&h, if ok { 0 } else { VT_INVALID_SESSION });
             }
-            x if x == cc(b"efrm") => {
-                let queued = self.prepare_efrm(&h.uuid, msg, surfaces);
+            x if x == cc(b"efrm") || x == cc(b"etil") => {
+                let tiles = x == cc(b"etil");
+                let queued = if tiles {
+                    self.prepare_etil(&h.uuid, msg, surfaces)
+                } else {
+                    self.prepare_efrm(&h.uuid, msg, surfaces)
+                };
                 let err = queued.as_ref().err().copied().unwrap_or(0);
                 let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
                 w.s32(cc(b",err"), err);
-                w.u32(cc(b",inf"), u32::from(err == 0));
-                // Queue the synchronous `efrm` reply before waking the encoder worker so
-                // `Efds`/`Eemt` callbacks for this frame never overtake the submit reply.
-                let _ = self.send_guest(&w.into_bytes());
-                if let Ok((shared, item)) = queued {
-                    let (lock, cv) = &*shared;
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.events.push_back(SessionEvent::EncodeFrame(item));
-                    cv.notify_all();
+                w.u32(if tiles { cc(b",efl") } else { cc(b",inf") }, u32::from(err == 0));
+                // Queue the synchronous submit reply before waking the encoder worker so
+                // callbacks for this frame never overtake the submit reply.
+                if !self.send_guest(&w.into_bytes()) {
+                    self.submit_reply_lost = true;
+                    return;
                 }
-            }
-            x if x == cc(b"etil") => {
-                let queued = self.prepare_etil(&h.uuid, msg, surfaces);
-                let err = queued.as_ref().err().copied().unwrap_or(0);
-                let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
-                w.s32(cc(b",err"), err);
-                w.u32(cc(b",efl"), if err != 0 { 0 } else { 1 });
-                let _ = self.send_guest(&w.into_bytes());
                 if let Ok((shared, item)) = queued {
                     let (lock, cv) = &*shared;
                     let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3991,6 +4464,17 @@ impl Client {
             }
             x if x == cc(b"ecfr") || x == cc(b"ecti") => {
                 if let Some(s) = self.sessions.get(&h.uuid).filter(|s| s.worker.is_some()) {
+                    // An accepted asynchronous Stop owns its reply space until
+                    // the status is queued or the worker is invalidated.
+                    if !self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .reserve_finish(&h.uuid, h.request, h.msg_type)
+                    {
+                        self.submit_reply_lost = true;
+                        return;
+                    }
                     let (lock, cv) = &*s.shared;
                     let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     g.events.push_back(SessionEvent::EncodeFinish {
@@ -4000,10 +4484,12 @@ impl Client {
                     });
                     cv.notify_all();
                 } else {
-                    self.reply_status(&h, 0);
+                    self.submit_reply_lost = !self.reply_status(&h, 0);
                 }
             }
-            x if x == cc(b"jcap") => self.reply_status(&h, VT_NO_ENCODER),
+            x if x == cc(b"jcap") => {
+                self.reply_status(&h, VT_NO_ENCODER);
+            }
             _ => {
                 if h.flags & FLAG_REQUEST != 0 {
                     self.reply_status(&h, VT_PROPERTY_NOT_SUPPORTED);
@@ -4216,7 +4702,11 @@ impl Client {
             self.reply_status(h, VT_INVALID_SESSION);
             return;
         }
-        let s = self.sessions.entry(h.uuid).or_insert_with(|| Session::new(codec, encoder));
+        if encoder && self.queue.lock().unwrap_or_else(PoisonError::into_inner).has_output(&h.uuid) {
+            self.reply_status(h, VT_ENCODER_MALFUNCTION);
+            return;
+        }
+        let s = self.sessions.entry(h.uuid).or_insert_with(|| Session::new(codec, encoder, self.next_callback.clone()));
         s.codec = codec;
         s.encoder = encoder;
         s.properties.airplay_flags = (self.avconferenced && encoder && is_hevc(codec)).then_some(false);
@@ -4442,7 +4932,7 @@ impl Client {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(host_session, (false, s.shared.clone()));
 
-        let next_req = Arc::new(AtomicU64::new(s.alloc_host_req()));
+        let next_req = s.next_host_req.clone();
         let arg = Box::into_raw(Box::new(DecodeWorkerArg {
             uuid: *uuid,
             codec_idx: idx,
@@ -4555,7 +5045,9 @@ impl Client {
         }
         let fourcc = if ten_bit { MEDIA_PIXFMT_P010 } else { MEDIA_PIXFMT_NV12 };
 
-        Self::teardown_session(&self.io, s);
+        if !Self::retire_encoder(&self.io, &self.queue, s, uuid) {
+            return VT_ENCODER_MALFUNCTION;
+        }
         let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
         if codec == FTVC {
             controls = display::controls(w, h);
@@ -4572,6 +5064,16 @@ impl Client {
         // SAFETY: the process executable name is fixed after guest startup.
         let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
         let mirror_rate = MirrorRate::open(&mut controls, codec, exe);
+        // This grace addresses large recording inputs sent by cameracaptured.
+        // Do not alter tile/photo encoders or display/AirPlay paces.
+        let camera_raw_tx_grace =
+            exe.to_bytes().rsplit(|&b| b == b'/').next().is_some_and(|name| name == b"cameracaptured")
+                && !tiles
+                && codec != FTVC
+                && mirror_rate.is_none()
+                && s.properties.airplay_flags.is_none()
+                && controls.gop != 1
+                && controls.gop != AIRPLAY_SCREEN_GOP;
         let (host_session, err, _) = self.io.open_encode_sync(enc_idx, fourcc, coded_w, coded_h, controls);
         if err != 0 || host_session == 0 {
             return if err != 0 { err } else { VT_ENCODER_MALFUNCTION };
@@ -4589,8 +5091,9 @@ impl Client {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(host_session, (true, s.shared.clone()));
 
-        let next_req = Arc::new(AtomicU64::new(s.alloc_host_req()));
+        let next_req = s.next_host_req.clone();
         let arg = Box::into_raw(Box::new(EncodeWorkerArg {
+            camera_raw_tx_grace,
             mirror_rate,
             controls,
             uuid: *uuid,
@@ -4668,13 +5171,15 @@ impl Client {
             return VT_PARAMETER_ERR;
         }
         let s = self.sessions.get_mut(uuid).unwrap();
-        Self::teardown_session(&self.io, s);
+        if !Self::retire_encoder(&self.io, &self.queue, s, uuid) {
+            return VT_ENCODER_MALFUNCTION;
+        }
         s.width = w;
         s.height = h;
         s.tiles = tiles;
         s.ten_bit = false;
         s.output_sample_bytes = 1;
-        s.encode_open_error = 0;
+        s.encode_open_error = None;
         let req = s.alloc_host_req();
         if display && self.ensure_encoder(uuid, cc(b"420v")) != 0 {
             // Let VideoToolbox select its software encoder before issuing
@@ -4697,16 +5202,31 @@ impl Client {
         let Some(s) = self.sessions.get(uuid) else {
             return VT_INVALID_SESSION;
         };
-        if s.encode_open_error != 0 {
-            return s.encode_open_error;
+        let (fault, reopen) = {
+            let g = s.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            (g.encoder_fault, g.reopen_after_timeout)
+        };
+        if let Some(err) = fault {
+            // Reopen only when the old worker is idle and all guest
+            // callbacks have been acknowledged; otherwise refuse this input.
+            return if reopen { self.open_encoder_session(uuid, fmt) } else { err };
         }
         if s.host_session != 0 && (surface_sample_bytes(fmt) != 2 || s.ten_bit || s.tiles) {
             return 0;
         }
+        if let Some((failed_format, err)) = s.encode_open_error {
+            if fmt == failed_format {
+                return err;
+            }
+        }
         let err = self.open_encoder_session(uuid, fmt);
-        if err != 0 {
-            if let Some(s) = self.sessions.get_mut(uuid) {
-                s.encode_open_error = err;
+        // A temporary busy epoch, transport failure, or allocation failure
+        // must not poison all future frames until the guest recreates a session.
+        if let Some(s) = self.sessions.get_mut(uuid) {
+            if matches!(err, VT_NO_ENCODER | VT_PARAMETER_ERR) {
+                s.encode_open_error = Some((fmt, err));
+            } else if err == 0 {
+                s.encode_open_error = None;
             }
         }
         err
@@ -5072,12 +5592,23 @@ pub fn external_method(handle: u64, req: &MethodRequest<'_>, resp: &mut MethodRe
                     nsurf += 1;
                 }
             }
+            c.submit_reply_lost = false;
             c.handle_message(&msg, &surfaces[..nsurf]);
+            if c.submit_reply_lost {
+                return kIOReturnNoMemory;
+            }
             resp.scalars = vec![0];
             kIOReturnSuccess
         }
         4 => {
-            // queue drained acknowledgement
+            // The guest has made room. Do not wait for it while inside an IOKit selector.
+            c.queue.lock().unwrap_or_else(PoisonError::into_inner).pump();
+            for s in c.sessions.values().filter(|s| s.encoder) {
+                let (lock, cv) = &*s.shared;
+                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                g.space_epoch = g.space_epoch.wrapping_add(1);
+                cv.notify_all();
+            }
             kIOReturnSuccess
         }
         _ => kIOReturnUnsupported,
@@ -5088,6 +5619,7 @@ pub fn external_method(handle: u64, req: &MethodRequest<'_>, resp: &mut MethodRe
 
 #[cfg(test)]
 mod tests {
+    include!("codec/delivery_tests.rs");
     use super::*;
     use std::ffi::CString;
     use std::os::unix::net::UnixListener;
@@ -6583,11 +7115,14 @@ mod tests {
         assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(true));
         assert_eq!(sample_flag(sample, "EarlierDisplayTimesAllowed"), Some(false));
         answer(&picture, b"Eemt", 0);
-        for expected in [24, 25] {
+        // The guest rejected frame 502's description; retrying with 503
+        // does not recover that sample. The first completion reports the
+        // failed epoch and clears its latch; the next empty epoch succeeds.
+        for (expected, err) in [(24, VT_ENCODER_MALFUNCTION), (25, 0)] {
             let reply = dequeue_guest(queue_addr);
             let h = parse_vt_header(&reply).unwrap();
             assert_eq!((h.msg_type, h.request), (cc(b"ecfr"), expected));
-            assert_eq!(param_s32(&reply, cc(b",err")), Some(0));
+            assert_eq!(param_s32(&reply, cc(b",err")), Some(err));
         }
         // A genuinely buffered picture still gets a bounded fallback drain, and the
         // helper error reaches both the missing frame and this completion.

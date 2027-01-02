@@ -2132,14 +2132,35 @@ fn host_device() {
     let props = host_props(&dir, "s26u", "SM-S948B", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s26-ultra") && c.host_line.contains("matched by ro.product.model=SM-S948B"));
+    assert_eq!(c.pen, Pen::Auto);
+    // The production iKernel switch uses this same matched host layer; explicit rollback still wins.
+    let native = rig.finish_sets(Some(&props), None, &["engine=ikernel", "display=drm"]).unwrap();
+    assert_eq!((native.pen, native.hz), (Pen::Auto, 120));
+    for recovery in ["display-hz=60", "hz=60"] {
+        let settings = ["engine=ikernel", "display=drm", recovery];
+        assert_eq!(rig.finish_sets(Some(&props), None, &settings).unwrap().hz, 60);
+    }
+    let native60 = rig
+        .finish_sets(Some(&props), None, &["engine=ikernel", "display=drm", "display-hz=120", "hz=60"])
+        .unwrap();
+    assert_eq!(native60.hz, 60);
+    let native_off = rig.finish_sets(Some(&props), None, &["engine=ikernel", "display=drm", "pen=off"]).unwrap();
+    assert_eq!(native_off.pen, Pen::Off);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
     assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
     assert_eq!(c.touch_rim_mm, 5);
+    assert_eq!((c.wifi_cell_if_no_wifi, c.cell_iradio), (Some(true), Some(true)));
+    assert_eq!(
+        rig.finish_sets(Some(&props), None, &["wifi-cell-if-no-wifi=0", "cell-iradio=0"])
+            .map(|c| (c.wifi_cell_if_no_wifi, c.cell_iradio))
+            .unwrap(),
+        (Some(false), Some(false))
+    );
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
-    // hz=60 and One UI's CPU ceilings (YMGPwcca/OneiOS integration/sm8850-upstream, the SM-S948B sessions of 2026-12-07).
-    assert!(c.hz == 60 && c.clocks_top_oneui);
+    // Use native 120 Hz while retaining One UI's CPU ceilings.
+    assert!(c.hz == 120 && c.clocks_top_oneui);
     assert_eq!(c.gpu_level, GpuLevel::Deadline);
     assert!(c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
     let fallback = rig
@@ -2148,7 +2169,7 @@ fn host_device() {
     assert_eq!(fallback.gpu_level, GpuLevel::Hold);
     assert!(!fallback.s26_gpu_refresh_budget && !fallback.s26_gpu_blob_prep);
     assert!(
-        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
+        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=120, clocks-top=oneui")
             && c.host_line.contains("hw-backend-haptics=treble")
             && c.host_line.contains("touch-rim-mm=5")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
@@ -2156,6 +2177,7 @@ fn host_device() {
         c.host_line
     );
     let mut c = host_clear(c);
+    c.pen = Pen::Off;
     c.encoder = Encoder::Off;
     c.session_mode = SessionMode::Hosted;
     c.touch_exclusive = false;
@@ -2173,6 +2195,8 @@ fn host_device() {
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
     c.touch_rim_mm = 0;
+    c.wifi_cell_if_no_wifi = off.wifi_cell_if_no_wifi;
+    c.cell_iradio = off.cell_iradio;
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);
@@ -2180,6 +2204,7 @@ fn host_device() {
     let props = host_props(&dir, "s26", "SC-51G", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s26") && c.panel_fallback == Some(PanelMode { width: 1080, height: 2340, hz: 120 }));
+    assert_eq!(c.pen, Pen::Off);
     assert!(!c.s26_gpu_refresh_budget && !c.s26_gpu_blob_prep);
     assert_eq!((c.width, c.height, c.scale, c.hz), (1179, 2556, 3, 120));
     assert_eq!((c.artwork_subtype, c.corner_radius), (2556, 39));
@@ -4463,25 +4488,27 @@ fn cellular_apn_uses_the_modem_label_limits_and_respects_overrides() {
 }
 
 #[test]
-fn s26_cellular_is_explicit_and_master_off_wins() {
+fn s26_cellular_is_automatic_and_master_off_wins() {
     let mut config = Config::new();
-    assert!(!config.s26_cellular);
-    assert_eq!(config.switch_value("s26-cellular").as_deref(), Some("0"));
+    assert_eq!(config.s26_cellular, None);
+    assert_eq!(config.switch_value("s26-cellular").as_deref(), Some("1"));
     assert_eq!(config.switch_value("native-cellular").as_deref(), Some("0"));
     args(&mut config, &["--set", "s26-cellular=1"]).unwrap();
-    assert!(config.s26_cellular);
+    assert_eq!(config.s26_cellular, Some(true));
     assert_eq!(config.switch_value("s26-cellular").as_deref(), Some("1"));
     assert!(config.set("native-cellular", "1").is_ok());
     assert_eq!(config.switch_value("native-cellular").as_deref(), Some("1"));
     assert!(config.set("native-cellular", "0").is_ok());
     assert_eq!(config.switch_value("native-cellular").as_deref(), Some("0"));
     assert!(config.set("s26-cellular", "maybe").is_err());
-    assert!(!Config::new().s26_cellular);
+    assert_eq!(Config::new().s26_cellular, None);
     for native in [None, Some(true), Some(false)] {
-        assert_eq!(native_cellular_request(false, false, native), native);
-        assert_eq!(native_cellular_request(false, true, native), native);
-        assert_eq!(native_cellular_request(true, false, native), Some(false));
-        assert_eq!(native_cellular_request(true, true, native), Some(native != Some(false)));
+        for s26 in [None, Some(false), Some(true)] {
+            assert_eq!(native_cellular_request(false, s26, native), native);
+        }
+        assert_eq!(native_cellular_request(true, None, native), native);
+        assert_eq!(native_cellular_request(true, Some(false), native), Some(false));
+        assert_eq!(native_cellular_request(true, Some(true), native), Some(native != Some(false)));
     }
 }
 

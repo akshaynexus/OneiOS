@@ -27,15 +27,16 @@
 //! (ENC_MSG_POOL: the RAM's memfd by SCM_RIGHTS), which the helper maps; a decoder session (DEC_MSG_OPEN) is MediaCodec
 //! in asynchronous mode on Android ([`crate::decode_ndk`]; the stand-in on a host), which writes each picture straight
 //! into a CAPTURE buffer the device gave it (DEC_MSG_CAPTURE) and says it (DEC_MSG_FRAME) from MediaCodec's own thread.
-use crate::backend::{Backend, Polled, Session};
+use crate::backend::{movie_copy_eligible, uhd_nv12_transport, Backend, Polled, Session, StageTiming};
 use crate::backend_stub::StubBackend;
 use crate::decoder::{DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
 use crate::link::*;
 use crate::pod::Pod;
 use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
+use crate::raw_arena;
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,31 @@ const HELPER_SESSIONS: usize = 8;
 const CODED_CAP: usize = 8 << 20;
 /// The watchdog's lines: an open that has waited this long (ms), each.
 const WATCH_MS: [u64; 2] = [1000, 2000];
+
+#[cfg(any(target_os = "android", test))]
+fn s26_uhd24_model(model: &[u8]) -> bool {
+    model.starts_with(b"SM-S948")
+}
+
+/// The 24 FPS expansion is only for the physical S26 Ultra; ordinary 30/60
+/// qualification stays unchanged. Host builds use the stand-in test backend.
+fn native_uhd24_enabled() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let mut model = [0 as libc::c_char; 92];
+        // SAFETY: valid NUL-terminated name and PROP_VALUE_MAX-size output.
+        let n = unsafe { libc::__system_property_get(c"ro.product.model".as_ptr(), model.as_mut_ptr()) };
+        if n <= 0 {
+            return false;
+        }
+        // SAFETY: __system_property_get NUL-terminates the property value.
+        s26_uhd24_model(unsafe { std::ffi::CStr::from_ptr(model.as_ptr()) }.to_bytes())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        true
+    }
+}
 
 fn stub_wanted() -> bool {
     !cfg!(target_os = "android") || std::env::var_os("ONEIOS_ENCODER_STUB").is_some()
@@ -147,11 +173,22 @@ fn send_coded(link: &Link, id: u32, p: &Polled, coded: &[u8]) {
     send(link, EncMsg { pts: p.pts_us, a: flags, ..EncMsg::new(ENC_MSG_CODED, id) }, &coded[..p.bytes]);
 }
 
-/// After a feed: every coded unit the session has ready (an error, or nothing more, ends it; so does an eos). The
-/// number of pictures sent. A configuration packet can arrive before the first picture.
-pub(crate) fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> u64 {
+/// Every ready coded unit; an error must reach the waiting client, not look like
+/// an empty output queue. Standalone codec configuration is not a picture.
+pub(crate) fn after_feed(
+    link: &Link,
+    id: u32,
+    enc: &mut dyn Session,
+    coded: &mut [u8],
+    terminal_errors: bool,
+) -> Result<u64, i32> {
     let mut pictures = 0;
-    while let Ok((p, config_only)) = enc.poll_with_config(coded) {
+    loop {
+        let (p, config_only) = match enc.poll_with_config(coded) {
+            Ok(p) => p,
+            Err(e) if terminal_errors => return Err(e),
+            Err(_) => break, // hosted virtio-media's existing policy
+        };
         if p.bytes == 0 && !p.eos {
             break;
         }
@@ -163,7 +200,40 @@ pub(crate) fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mu
             break;
         }
     }
-    pictures
+    Ok(pictures)
+}
+
+/// EAGAIN from MediaCodec.dequeueInputBuffer occurs before accepting the frame.
+/// Pump once and retry that same unconsumed buffer, never retry an uncertain
+/// queueInputBuffer/EIO. Two backend waits bound this path.
+fn feed_and_poll(
+    enc: &mut dyn Session,
+    payload: &[u8],
+    pts: i64,
+    force: bool,
+    mut pump: impl FnMut(&mut dyn Session) -> Result<u64, i32>,
+) -> Result<u64, i32> {
+    let mut sent = 0;
+    match enc.feed(payload, pts, force) {
+        Err(e) if e == libc::EAGAIN => {
+            sent += pump(enc)?;
+            enc.feed(payload, pts, force)?;
+        }
+        other => other?,
+    }
+    Ok(sent + pump(enc)?)
+}
+
+fn report_restart(link: &Link, session: u32, restarts: u64, fed: bool) {
+    if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
+        let how = if fed { "coding again from a key frame" } else { "its first frame refused" };
+        say(link, false, &format!("session {session}: flushed after its drain, {how}"));
+    }
+}
+
+fn encoder_failed(link: &Link, id: u32, err: i32) {
+    say(link, true, &format!("session {id}: terminal encoder failure errno {err}"));
+    send(link, EncMsg { a: err.max(1) as u32, ..EncMsg::new(ENC_MSG_ERROR, id) }, &[]);
 }
 
 /// The first and the longest wait (ms) for a message while a session has frames fed and not yet coded: each wait that
@@ -180,9 +250,54 @@ fn message_within(fd: i32, ms: i32) -> bool {
     unsafe { libc::poll(&mut p, 1, ms) != 0 }
 }
 
-/// After a drain: every coded unit, then the EOS message once the drain's end came, or after about 2 s of nothing
-/// (the codec's flush is waited for that long at most).
-fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
+/// MediaCodec EAGAIN means no EOS input buffer has been acquired yet.
+/// Pump output before retrying, but never retry a successful drain or an
+/// uncertain queue_input/flush error. The overall drain still has one budget.
+fn submit_drain(
+    enc: &mut dyn Session,
+    deadline: Instant,
+    mut pump: impl FnMut(&mut dyn Session) -> Result<u64, i32>,
+) -> Result<(), i32> {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        if Instant::now() >= deadline {
+            return Err(libc::ETIMEDOUT);
+        }
+        match enc.drain() {
+            Err(e) if e == libc::EAGAIN && attempt + 1 < MAX_ATTEMPTS => {
+                pump(enc)?;
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
+/// After a drain, report EOS only when the backend actually emitted it.
+fn after_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8], deadline: Instant) -> Result<(), i32> {
+    loop {
+        let p = enc.poll(coded)?;
+        if p.bytes > 0 {
+            // Native drains use the explicit EOS control as their sole terminal.
+            // Preserve the final nonempty sample, PTS and key flag.
+            send_coded(link, id, &Polled { eos: false, ..p }, coded);
+        }
+        if p.eos {
+            send(link, EncMsg::new(ENC_MSG_EOS, id), &[]);
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(libc::ETIMEDOUT);
+        }
+        if p.bytes == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+// Hosted virtio-media does not consume asynchronous terminal failures.
+// Keep its previous drain policy until that guest queue has fault handling.
+fn legacy_drain(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
     let mut waited = 0;
     while waited < 1000 {
         let p = enc.poll(coded).unwrap_or_default();
@@ -399,7 +514,7 @@ fn warm_up(link: Link) {
     let start = Instant::now();
     let found = match caps(MEDIA_PIXFMT_HEVC) {
         Ok(c) => {
-            let (w, h) = c.coded_size(2, 2);
+            let (w, h) = c.coded_size(2, 2).unwrap_or((2, 2));
             format!(
                 "{}{}: widths {}-{}, heights {}-{}, alignment {}x{}; smallest {w}x{h}, Main10 (P010) there {}",
                 c.name.to_string_lossy(),
@@ -416,7 +531,7 @@ fn warm_up(link: Link) {
         Err(why) => format!("no capabilities: {why}"),
     };
     let listed = start.elapsed().as_millis();
-    let (w, h) = caps(MEDIA_PIXFMT_HEVC).map_or((96, 96), |c| c.coded_size(96, 96));
+    let (w, h) = caps(MEDIA_PIXFMT_HEVC).map_or((96, 96), |c| c.coded_size(96, 96).unwrap_or((96, 96)));
     let opened =
         crate::backend_ndk::NdkBackend.open(MEDIA_PIXFMT_HEVC, crate::proto::MEDIA_PIXFMT_NV12, w, h).is_some();
     say(
@@ -490,6 +605,69 @@ fn media_services_text(present: u32, checked: u32) -> String {
     format!("media services: {}", parts.join(", "))
 }
 
+#[derive(Default)]
+struct UhdFeedTiming {
+    fps: u32,
+    raw_payload_read: StageTiming,
+    feed_and_poll: StageTiming,
+    failed: u64,
+    raw_shared_inputs: u64,
+}
+
+struct EncoderSlot {
+    id: u32,
+    enc: Box<dyn Session>,
+    waiting: u64,
+    terminal_errors: bool,
+    timing: Option<UhdFeedTiming>,
+}
+
+impl EncoderSlot {
+    fn close(self, link: &Link, error: Option<i32>) {
+        if let Some(error) = error {
+            encoder_failed(link, self.id, error);
+        }
+        let Some(t) = self.timing else { return };
+        let id = self.id;
+        let (dequeue, copy, queue, busy) = self.enc.input_timing().map_or(([0; 3], [0; 3], [0; 3], 0), |n| {
+            (n.dequeue.summary(), n.copy.summary(), n.queue.summary(), n.dequeue_busy)
+        });
+        say(link, false, &format!(
+            "native UHD{} helper session {id} stages calls_avg_max_us payload_read={:?} feed_and_poll={:?} dequeue={:?} input_copy={:?} queue={:?} dequeue_busy={busy} feed_failures={} shared_inputs={}",
+            t.fps, t.raw_payload_read.summary(), t.feed_and_poll.summary(), dequeue, copy, queue, t.failed, t.raw_shared_inputs
+        ));
+    }
+}
+
+// Read each fixed header with recvmsg: unlike read_exact this preserves the
+// optional SCM_RIGHTS offer. Legacy ordinary headers take exactly the same bytes.
+fn receive_header(reader: &File) -> std::io::Result<(EncMsg, Option<OwnedFd>)> {
+    let mut m = EncMsg::default();
+    let mut filled = 0;
+    let mut fd = None;
+    while filled < m.as_bytes().len() {
+        let got =
+            match xh_core::fd::recv_with_fds(reader.as_fd(), &mut m.as_bytes_mut()[filled..], 2, libc::MSG_WAITALL) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+        if got.length == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if got.truncated || got.fds.len() > 1 || (!got.fds.is_empty() && (filled != 0 || fd.is_some())) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        if let Some(new) = got.fds.into_iter().next() {
+            fd = Some(new);
+        }
+        filled += got.length;
+    }
+    if (m.type_ == ENC_MSG_RAW_OFFER) != fd.is_some() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((m, fd))
+}
+
 /// The helper's main: its exit code.
 pub fn main() -> i32 {
     // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
@@ -505,14 +683,15 @@ pub fn main() -> i32 {
     #[cfg(target_os = "android")]
     let threads = (!stub_wanted()).then(binder_threads);
     let backend = backend();
-    // each session: its id, its codec, its frames fed and not yet coded
-    let mut sessions: Vec<(u32, Box<dyn Session>, u64)> = Vec::with_capacity(HELPER_SESSIONS);
+    let uhd24_enabled = native_uhd24_enabled();
+    let mut sessions: Vec<EncoderSlot> = Vec::with_capacity(HELPER_SESSIONS);
     let mut coded = vec![0u8; CODED_CAP];
     let mut payload = Vec::new();
     // The media services MediaCodec's open may wait for (issue #551), asked once (never waits): in the HELLO for
     // xnuhost's refusal lines, and a line of their own.
     let (present, checked) = media_services();
-    let hello = EncMsg { a: ENC_LINK_VERSION, b: present, c: checked, ..EncMsg::new(ENC_MSG_HELLO, 0) };
+    let hello =
+        EncMsg { a: ENC_LINK_VERSION, b: present, c: checked, pts: ENC_RAW_ARENA_CAP, ..EncMsg::new(ENC_MSG_HELLO, 0) };
     if hello.send(&mut *link.lock().unwrap_or_else(PoisonError::into_inner), &[]).is_err() {
         return 1;
     }
@@ -537,25 +716,95 @@ pub fn main() -> i32 {
         let (watch, link) = (Arc::clone(&watch), Arc::clone(&link));
         let _ = std::thread::Builder::new().name("watchdog".into()).spawn(move || watch.run(&link));
     }
+    // Keep this mapping independently of EncoderSlot until CLOSE. If a native
+    // encoder faults while several descriptors are queued, release those exact
+    // tokens without reading/encoding them; only CLOSE retires the mapping.
+    let mut raw: Option<(u32, raw_arena::Reader)> = None;
     let mut wait_ms = OUT_WAIT_MS[0];
     loop {
-        if sessions.iter().any(|s| s.2 > 0) && !message_within(reader.as_raw_fd(), wait_ms) {
+        if sessions.iter().any(|s| s.waiting > 0) && !message_within(reader.as_raw_fd(), wait_ms) {
             let mut out = 0;
-            for (id, enc, waiting) in sessions.iter_mut().filter(|s| s.2 > 0) {
-                let sent = after_feed(&link, *id, enc.as_mut(), &mut coded);
-                *waiting = waiting.saturating_sub(sent);
-                out += sent;
+            // Failure retires only its own helper session. The driver's
+            // outstanding input buffers get terminal errors via ENC_MSG_ERROR.
+            let mut i = 0;
+            while i < sessions.len() {
+                let EncoderSlot { id, enc, waiting, terminal_errors, .. } = &mut sessions[i];
+                if *waiting > 0 {
+                    match after_feed(&link, *id, enc.as_mut(), &mut coded, *terminal_errors) {
+                        Ok(sent) => {
+                            *waiting = waiting.saturating_sub(sent);
+                            out += sent;
+                        }
+                        Err(err) => {
+                            sessions.swap_remove(i).close(&link, Some(err));
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
             }
             wait_ms = if out != 0 { OUT_WAIT_MS[0] } else { (wait_ms * 2).min(OUT_WAIT_MS[1]) };
             continue;
         }
         wait_ms = OUT_WAIT_MS[0];
-        let Ok(m) = EncMsg::receive(&mut reader) else { break };
+        let Ok((m, fd)) = receive_header(&reader) else { break };
+        let slot = sessions.iter().position(|s| s.id == m.session);
+        if m.type_ == ENC_MSG_RAW_OFFER {
+            if m.len != 0
+                || m.pts != 0
+                || m.a != 0
+                || m.b != 0
+                || m.c != 0
+                || raw.is_some()
+                || !slot.is_some_and(|i| sessions[i].timing.is_some() && sessions[i].terminal_errors)
+            {
+                return 1;
+            }
+            let Some(fd) = fd else {
+                return 1;
+            };
+            // A valid offer whose local mapping is unavailable may decline only
+            // before any descriptor. A corrupt input must not be treated as pixels.
+            match raw_arena::Reader::attach(fd) {
+                Ok(arena) => {
+                    raw = Some((m.session, arena));
+                    send(&link, EncMsg { a: 1, ..EncMsg::new(ENC_MSG_RAW_READY, m.session) }, &[]);
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::InvalidData => {
+                    send(&link, EncMsg::new(ENC_MSG_RAW_READY, m.session), &[])
+                }
+                Err(_) => return 1,
+            }
+            continue;
+        }
+        let token = if m.type_ == ENC_MSG_RAW_FEED {
+            if m.len != 0 || m.a > 1 || !raw.as_ref().is_some_and(|(owner, _)| *owner == m.session) {
+                return 1;
+            }
+            Some(raw_arena::Token { session: m.session, slot: m.b, sequence: m.c })
+        } else {
+            None
+        };
+        if m.type_ == ENC_MSG_FEED && raw.as_ref().is_some_and(|(owner, _)| *owner == m.session) {
+            return 1;
+        }
+        let raw_frame = match token {
+            Some(t) => match raw.as_mut().and_then(|(_, arena)| arena.frame(t)) {
+                Some(p) => Some(p),
+                None => return 1,
+            },
+            None => None,
+        };
+        // Includes buffer preparation and the blocking second socket's raw payload read.
+        let payload_started =
+            slot.filter(|&i| m.type_ == ENC_MSG_FEED && sessions[i].timing.is_some()).map(|_| Instant::now());
         payload.resize(m.len as usize, 0);
         if reader.read_exact(&mut payload).is_err() {
             break;
         }
-        let slot = sessions.iter().position(|(id, _, _)| *id == m.session);
+        if let Some((timing, start)) = slot.and_then(|i| sessions[i].timing.as_mut()).zip(payload_started) {
+            timing.raw_payload_read.note(start.elapsed());
+        }
         let decoder = decoders.iter().position(|(id, _)| *id == m.session);
         match (m.type_, slot) {
             (ENC_MSG_OPEN, _) => {
@@ -573,34 +822,98 @@ pub fn main() -> i32 {
                     say(&link, false, &format!("an open of {what} came back after {took} ms ({how})"));
                 }
                 let (ok, coding) = enc.as_ref().map_or((false, 0), |e| (true, e.coding() as u32));
-                if let Some(enc) = enc {
-                    sessions.push((m.session, enc, 0));
+                let info = enc.as_ref().and_then(|enc| enc.open_info());
+                let native = m.pts == ENC_OPEN_TERMINAL_ERRORS;
+                let qualified = native && (config.fps != 24 || uhd24_enabled);
+                let timed = qualified && uhd_nv12_transport(input, m.b, m.c, &config);
+                if let Some(mut enc) = enc {
+                    if timed {
+                        enc.enable_input_timing();
+                    }
+                    if qualified && movie_copy_eligible(input, m.b, m.c, &config) {
+                        enc.enable_movie_copy();
+                    }
+                    sessions.push(EncoderSlot {
+                        id: m.session,
+                        enc,
+                        waiting: 0,
+                        terminal_errors: native,
+                        timing: timed.then(|| UhdFeedTiming { fps: config.fps, ..Default::default() }),
+                    });
                 }
-                send(&link, EncMsg { a: u32::from(ok), b: coding, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) }, &[]);
+                let raw_tag = match (ok && timed, config.fps) {
+                    (true, 24) => ENC_OPEN_REPLY_RAW_UHD24,
+                    (true, 30) => ENC_OPEN_REPLY_RAW_UHD30,
+                    _ => 0,
+                };
+                send(
+                    &link,
+                    EncMsg { a: u32::from(ok), b: coding, c: raw_tag, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) },
+                    &[],
+                );
+                // The OPEN reply is not held behind the diagnostic write.
+                if let Some(info) = info {
+                    say(
+                        &link,
+                        false,
+                        &format!("encoder helper session {}: requested {what} @{} fps; {info}", m.session, config.fps),
+                    );
+                }
             }
-            (ENC_MSG_FEED, Some(i)) => {
-                let (_, enc, waiting) = &mut sessions[i];
+            (ENC_MSG_FEED | ENC_MSG_RAW_FEED, Some(i)) => {
+                let frame = raw_frame.unwrap_or(&payload);
+                let EncoderSlot { enc, waiting, terminal_errors, timing, .. } = &mut sessions[i];
                 let restarts = crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
-                let fed = enc.feed(&payload, m.pts, m.a & 1 != 0);
-                if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
-                    // once a movie: the codec flushed after its drain (zm110: it took no frame after the first stop)
-                    let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
-                    say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
+                if *terminal_errors {
+                    let started = timing.as_ref().map(|_| Instant::now());
+                    let fed = feed_and_poll(enc.as_mut(), frame, m.pts, m.a & 1 != 0, |enc| {
+                        after_feed(&link, m.session, enc, &mut coded, true)
+                    });
+                    if let Some((timing, start)) = timing.as_mut().zip(started) {
+                        timing.feed_and_poll.note(start.elapsed());
+                        timing.failed = timing.failed.saturating_add(u64::from(fed.is_err()));
+                        timing.raw_shared_inputs = timing.raw_shared_inputs.saturating_add(u64::from(token.is_some()));
+                    }
+                    report_restart(&link, m.session, restarts, fed.is_ok());
+                    match fed {
+                        Ok(sent) => *waiting = (*waiting + 1).saturating_sub(sent),
+                        Err(err) => {
+                            sessions.swap_remove(i).close(&link, Some(err));
+                        }
+                    }
+                } else {
+                    let fed = enc.feed(frame, m.pts, m.a & 1 != 0);
+                    report_restart(&link, m.session, restarts, fed.is_ok());
+                    let sent = after_feed(&link, m.session, enc.as_mut(), &mut coded, false).unwrap_or_default();
+                    *waiting = (*waiting + u64::from(fed.is_ok())).saturating_sub(sent);
                 }
-                let sent = after_feed(&link, m.session, enc.as_mut(), &mut coded); // whatever came out
-                *waiting = (*waiting + u64::from(fed.is_ok())).saturating_sub(sent);
             }
             (ENC_MSG_SET_BITRATE, Some(i)) => {
-                let enc = &mut sessions[i].1;
+                let enc = &mut sessions[i].enc;
                 let _ = enc.set_bitrate(m.a);
             }
             (ENC_MSG_DRAIN, Some(i)) => {
-                let (_, enc, waiting) = &mut sessions[i];
-                let _ = enc.drain();
-                after_drain(&link, m.session, enc.as_mut(), &mut coded);
-                *waiting = 0; // the drain took every unit there was
+                let EncoderSlot { enc, waiting, terminal_errors, .. } = &mut sessions[i];
+                if *terminal_errors {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let result =
+                        submit_drain(enc.as_mut(), deadline, |enc| after_feed(&link, m.session, enc, &mut coded, true))
+                            .and_then(|()| after_drain(&link, m.session, enc.as_mut(), &mut coded, deadline));
+                    match result {
+                        Ok(()) => *waiting = 0,
+                        Err(err) => {
+                            sessions.swap_remove(i).close(&link, Some(err));
+                        }
+                    }
+                } else {
+                    let _ = enc.drain();
+                    legacy_drain(&link, m.session, enc.as_mut(), &mut coded);
+                    *waiting = 0;
+                }
             }
-            (ENC_MSG_CLOSE, Some(i)) => drop(sessions.swap_remove(i)),
+            (ENC_MSG_CLOSE, Some(i)) => {
+                sessions.swap_remove(i).close(&link, None);
+            }
             // the decoder (2026-11-24)
             (DEC_MSG_OPEN, _) => {
                 let what = format!("a decoder of {} {}x{}", crate::proto::codec_name(m.a), m.b, m.c);
@@ -642,6 +955,161 @@ pub fn main() -> i32 {
             }
             _ => {}
         }
+        if let Some(t) = token {
+            // feed consumes/copies input synchronously by Session contract. A
+            // faulted session's later queued descriptors are discarded, but
+            // each exact lease still receives its release before the CLOSE.
+            raw_arena::release_fence();
+            send(&link, EncMsg { a: t.slot, b: t.sequence, ..EncMsg::new(ENC_MSG_RAW_RELEASE, t.session) }, &[]);
+        }
+        if m.type_ == ENC_MSG_CLOSE && raw.as_ref().is_some_and(|(owner, _)| *owner == m.session) {
+            raw = None;
+            send(&link, EncMsg::new(ENC_MSG_RAW_CLOSED, m.session), &[]);
+        }
     }
     0
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn uhd24_model_matches_only_s26_ultra() {
+        for model in [b"SM-S948B".as_slice(), b"SM-S948U1"] {
+            assert!(s26_uhd24_model(model));
+        }
+        for model in [b"".as_slice(), b"SM-S942B", b"SM-S938B", b"Pixel 10 Pro", b"Galaxy S26 Ultra"] {
+            assert!(!s26_uhd24_model(model));
+        }
+    }
+
+    #[test]
+    fn fd_header_receives_ordinary_and_fragmented_offers_and_rejects_extras() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let (mut host, helper) = UnixStream::pair().unwrap();
+        let reader = File::from(OwnedFd::from(helper));
+        let hello = EncMsg::new(ENC_MSG_OPEN, 4);
+        hello.send(&mut host, &[]).unwrap();
+        assert_eq!(receive_header(&reader).unwrap().0, hello);
+        let offer = EncMsg::new(ENC_MSG_RAW_OFFER, 4);
+        let arena = raw_arena::Writer::create().unwrap();
+        let (prefix, suffix) = offer.as_bytes().split_at(5);
+        let send_fds = |host: &UnixStream, bytes: &[u8], fds: &[std::os::fd::BorrowedFd<'_>]| {
+            let sent =
+                xh_core::fd::send_with_fds(host.as_fd(), &[std::io::IoSlice::new(bytes)], fds, libc::MSG_NOSIGNAL)
+                    .unwrap();
+            assert_eq!(sent, bytes.len());
+        };
+        send_fds(&host, prefix, &[arena.fd()]);
+        host.write_all(suffix).unwrap();
+        let (msg, fd) = receive_header(&reader).unwrap();
+        assert_eq!(msg, offer);
+        assert!(raw_arena::Reader::attach(fd.unwrap()).is_ok());
+        send_fds(&host, offer.as_bytes(), &[arena.fd(), arena.fd()]);
+        assert_eq!(receive_header(&reader).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[derive(Default)]
+    struct Script {
+        results: VecDeque<Result<(), i32>>,
+        output: VecDeque<Polled>,
+        feeds: Vec<(i64, bool)>,
+        drains: usize,
+        submitted: usize,
+    }
+
+    impl Session for Script {
+        fn feed(&mut self, _: &[u8], pts: i64, force: bool) -> Result<(), i32> {
+            self.feeds.push((pts, force));
+            self.results.pop_front().unwrap()
+        }
+        fn drain(&mut self) -> Result<(), i32> {
+            self.drains += 1;
+            let result = self.results.pop_front().unwrap();
+            self.submitted += usize::from(result.is_ok());
+            result
+        }
+        fn poll(&mut self, out: &mut [u8]) -> Result<Polled, i32> {
+            let p = self.output.pop_front().unwrap_or_default();
+            if p.bytes != 0 {
+                out[..p.bytes].copy_from_slice(&[0, 0, 1, 0x65]);
+            }
+            Ok(p)
+        }
+    }
+
+    #[test]
+    fn retry_only_unconsumed_input_and_preserve_pts_when_encoder_busy() {
+        let busy = Err(libc::EAGAIN);
+        for (results, pts, force, pump, expected, polls) in [
+            (vec![busy, Ok(())], 16666, true, Ok(1), Ok(2), 2),
+            (vec![busy, busy], 33333, false, Ok(0), Err(libc::EAGAIN), 1),
+            (vec![Err(libc::EIO)], 49999, false, Ok(0), Err(libc::EIO), 0),
+            (vec![Ok(())], 0, true, Err(libc::ENOSPC), Err(libc::ENOSPC), 1),
+        ] {
+            let attempts = results.len();
+            let mut s = Script { results: results.into(), ..Default::default() };
+            let mut pumped = 0;
+            assert_eq!(
+                feed_and_poll(&mut s, &[7], pts, force, |_| {
+                    pumped += 1;
+                    pump
+                }),
+                expected
+            );
+            assert_eq!(s.feeds, vec![(pts, force); attempts]);
+            assert_eq!(pumped, polls);
+        }
+    }
+
+    #[test]
+    fn drain_retries_only_pre_submit_busy_and_never_duplicates_eos() {
+        let busy = Err(libc::EAGAIN);
+        for (results, budget, expected, attempts, eos, polls) in [
+            (vec![busy, busy, Ok(())], Duration::from_secs(1), Ok(()), 3, 1, 2),
+            (vec![busy; 8], Duration::from_secs(1), busy, 8, 0, 7),
+            (vec![Err(libc::EIO)], Duration::from_secs(1), Err(libc::EIO), 1, 0, 0),
+            (vec![], Duration::ZERO, Err(libc::ETIMEDOUT), 0, 0, 0),
+        ] {
+            let mut s = Script { results: results.into(), ..Default::default() };
+            let mut pumped = 0;
+            assert_eq!(
+                submit_drain(&mut s, Instant::now() + budget, |_| {
+                    pumped += 1;
+                    Ok(1)
+                }),
+                expected
+            );
+            assert_eq!((s.drains, s.submitted, pumped), (attempts, eos, polls));
+        }
+    }
+
+    #[test]
+    fn native_drain_preserves_final_access_unit_and_emits_one_terminal() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (mut host, helper) = UnixStream::pair().unwrap();
+        let link = Arc::new(Mutex::new(File::from(OwnedFd::from(helper))));
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut coded = [0u8; 16];
+        for pts in [123, 456] {
+            let mut enc = Script {
+                output: [Polled { bytes: 4, key: true, pts_us: pts, eos: true }].into(),
+                ..Default::default()
+            };
+            after_drain(&link, 7, &mut enc, &mut coded, Instant::now() + Duration::from_secs(1)).unwrap();
+            let packet = EncMsg::receive(&mut host).unwrap();
+            assert_eq!((packet.type_, packet.session, packet.pts, packet.a, packet.len), (ENC_MSG_CODED, 7, pts, 1, 4));
+            let mut sample = [0; 4];
+            host.read_exact(&mut sample).unwrap();
+            assert_eq!(sample, [0, 0, 1, 0x65]);
+            assert_eq!(EncMsg::receive(&mut host).unwrap(), EncMsg::new(ENC_MSG_EOS, 7));
+            assert!(!message_within(host.as_raw_fd(), 0));
+        }
+        assert_eq!(after_drain(&link, 7, &mut Script::default(), &mut coded, Instant::now()), Err(libc::ETIMEDOUT));
+        assert!(!message_within(host.as_raw_fd(), 0));
+    }
 }

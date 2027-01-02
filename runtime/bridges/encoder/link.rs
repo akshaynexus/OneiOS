@@ -10,27 +10,37 @@ use crate::proto::MEDIA_PIXFMT_NV12;
 use std::io::{self, Read, Write};
 
 /// 2 (2026-11-23): the OPEN's input format, the OPEN_REPLY's coding, ENC_MSG_LOG. 3 (2026-11-24): the decoder (the
-/// pool, DEC_MSG_*). xnuhost and the helper ship together; a HELLO of another version is refused.
-pub const ENC_LINK_VERSION: u32 = 3;
+/// pool, DEC_MSG_*). 4 requires the native encoder's explicit terminal error
+/// contract (opt-in OPEN flag). xnuhost and helper ship together.
+pub const ENC_LINK_VERSION: u32 = 4;
 
 /// helper -> device at start: a = ENC_LINK_VERSION, b = the Android media services registered when it started
 /// ([`MEDIA_SERVICES`] bits), c = the ones it could ask about (0: none asked: an older helper, the stand-in, a host)
 pub const ENC_MSG_HELLO: u32 = 1;
 /// device -> helper: a = codec FourCC, b = width, c = height, payload = the input FourCC (u32 LE: NV12 or P010)
 pub const ENC_MSG_OPEN: u32 = 2;
-/// helper -> device: session, a = 1 opened (0 refused), b = its coding ([`crate::backend::Coding`])
+/// ENC_MSG_OPEN.pts selects the native OCDC terminal-error contract (0 is
+/// hosted virtio-media's existing behavior).
+pub const ENC_OPEN_TERMINAL_ERRORS: i64 = 1;
+/// helper -> device: session, a = 1 opened (0 refused), b = its coding ([`crate::backend::Coding`]),
+/// c = optional per-open RAW1 UHD24/30 support tag (zero on old helpers; old hosts ignore c)
 pub const ENC_MSG_OPEN_REPLY: u32 = 3;
+/// Exact native UHD24/30 sessions require the rate-specific affirmative OPEN tag
+/// in addition to HELLO.pts RAW1. Older RAW1 helpers would reject a new rate.
+pub const ENC_OPEN_REPLY_RAW_UHD24: u32 = u32::from_be_bytes(*b"U241");
+pub const ENC_OPEN_REPLY_RAW_UHD30: u32 = u32::from_be_bytes(*b"U301");
 /// device -> helper: session, pts (us) in pts, payload = the frame (NV12 or P010, as opened)
 pub const ENC_MSG_FEED: u32 = 4;
 /// device -> helper: session
 pub const ENC_MSG_DRAIN: u32 = 5;
 /// device -> helper: session
 pub const ENC_MSG_CLOSE: u32 = 6;
-/// helper -> device: session, pts, flags (bit0 key, bit1 eos), payload = Annex-B AU
+/// helper -> device: session, pts, flags (bit0 key, bit1 legacy eos), payload = Annex-B AU.
+/// A native drain terminates with a distinct ENC_MSG_EOS; its last nonempty AU is ordinary CODED.
 pub const ENC_MSG_CODED: u32 = 7;
 /// helper -> device: session (the drain finished, no more coded buffers)
 pub const ENC_MSG_EOS: u32 = 8;
-/// helper -> device: session
+/// helper -> device: terminal encoder session failure; a = positive errno. No later coded units or EOS for it.
 pub const ENC_MSG_ERROR: u32 = 9;
 /// helper -> device: session 0, a = 1 an error (0 news), payload = a line for xnuhost's log (the helper's own: its
 /// binder threads, its warm-up, an open that takes long and where it waits)
@@ -59,6 +69,20 @@ pub const DEC_MSG_FORMAT: u32 = 17;
 pub const DEC_MSG_FRAME: u32 = 18;
 /// device -> helper: session, a = target bitrate in bits/sec (dynamic mid-stream `AMediaCodec_setParameters`)
 pub const ENC_MSG_SET_BITRATE: u32 = 19;
+
+// Optional helper-local extension of V4 negotiated by HELLO.pts. No guest
+// protocol change. Allocate a mapping only for exact native UHD60 or explicitly acknowledged UHD24/30.
+pub const ENC_RAW_ARENA_CAP: i64 = 0x52415731; // RAW1
+/// host -> helper, exact native session: only header with read-only SCM_RIGHTS.
+pub const ENC_MSG_RAW_OFFER: u32 = 20;
+/// helper -> host: a=1 accepted, 0 unavailable; no payload.
+pub const ENC_MSG_RAW_READY: u32 = 21;
+/// host -> helper: a=force key, b=slot, c=sequence, pts=frame PTS; no payload.
+pub const ENC_MSG_RAW_FEED: u32 = 22;
+/// helper -> host: a=slot, b=sequence; no payload.
+pub const ENC_MSG_RAW_RELEASE: u32 = 23;
+/// helper -> host after CLOSE and unmapping; no payload, exact owner session.
+pub const ENC_MSG_RAW_CLOSED: u32 = 24;
 
 /// Payload of `ENC_MSG_OPEN` (24 bytes; older 4-byte payloads carrying only `input` still decode with default config).
 #[repr(C)]

@@ -45,6 +45,33 @@ pub(crate) fn preview_configuration_refused(failure: CallFailure) -> bool {
     matches!(failure, CallFailure::Service { exception: -8, status: 1 | 4 })
 }
 
+/// A logical parent carrying a bound physical output remains a real member route.
+/// Only legacy compatibility previews may drop that binding after refusal.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy)]
+struct StreamBinding<'a> {
+    id: &'a str,
+    named_s26u_lens: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl<'a> StreamBinding<'a> {
+    fn new(model: &str, id: &'a str, role: crate::proto::Role) -> Self {
+        use crate::proto::Role;
+        let named_s26u_lens = model.starts_with("SM-S948")
+            && matches!(role, Role::Wide | Role::Front | Role::Ultrawide | Role::Tele3 | Role::Tele5);
+        Self { id, named_s26u_lens }
+    }
+
+    fn expected_member(self) -> Option<&'a str> {
+        (self.named_s26u_lens && !self.id.is_empty()).then_some(self.id)
+    }
+
+    fn allow_logical_retry(self, fixed_video: bool, failure: CallFailure) -> bool {
+        !fixed_video && !self.id.is_empty() && !self.named_s26u_lens && preview_configuration_refused(failure)
+    }
+}
+
 /// Whether a failed `configureStreams` / `configureStreamsV2` attempt should advance to the next
 /// compatibility configuration (e.g. `configureStreamsV2` -> `configureStreams`, `DATASPACE_UNKNOWN` ->
 /// `DATASPACE_JFIF`, or preview `sessionParams` -> empty `sessionParams`). Never retries `CAMERA_IN_USE (2)`,
@@ -125,8 +152,8 @@ pub const DEVICE_OPEN: u32 = 4;
 pub const DEVICE_SET_TORCH_MODE: u32 = 6;
 /// `ICameraDevice::turnOnTorchWithStrengthLevel(int torchStrength)` (AIDL v1+/Android 13+).
 pub const DEVICE_TURN_ON_TORCH_STRENGTH: u32 = 7;
-/// `ICameraDevice::getTorchStrengthLevel() -> int`.
-pub const DEVICE_GET_TORCH_STRENGTH: u32 = 8;
+/// ICameraDevice AIDL v3: isStreamCombinationWithSettingsSupported(StreamConfiguration).
+pub const DEVICE_STREAM_COMBINATION_WITH_SETTINGS: u32 = 10;
 pub const SESSION_CLOSE: u32 = 0;
 pub const SESSION_CONFIGURE_STREAMS: u32 = 1;
 pub const SESSION_DEFAULT_SETTINGS: u32 = 2;
@@ -340,8 +367,12 @@ pub trait Parcel {
     fn read_i32(&mut self) -> Option<i32>;
     fn read_i64(&mut self) -> Option<i64>;
     fn read_bool(&mut self) -> Option<bool>;
-    /// A string of at most 256 bytes; a null string is "".
-    fn read_string(&mut self) -> Option<String>;
+    /// Outer None is a failed read. A present null field is Some(None), not an empty String.
+    fn read_nullable_string(&mut self) -> Option<Option<String>>;
+    /// Historical behavior for ordinary binder fields: a null string is "".
+    fn read_string(&mut self) -> Option<String> {
+        self.read_nullable_string().map(Option::unwrap_or_default)
+    }
     fn read_bytes(&mut self) -> Option<Vec<u8>>;
     /// A file descriptor (ours to close), -1 for none.
     fn read_fd(&mut self) -> Option<i32>;
@@ -376,7 +407,7 @@ pub fn get_begin(p: &mut impl Parcel) -> Option<i32> {
     }
     let start = p.position();
     let size = p.read_i32()?;
-    (4..=1 << 28).contains(&size).then_some(start + size)
+    (4..=1 << 28).contains(&size).then(|| start.checked_add(size)).flatten()
 }
 
 pub fn skip_parcelable(p: &mut impl Parcel) -> bool {
@@ -440,6 +471,7 @@ pub struct ConfigureAttempt {
     pub use_v2: bool,
     pub dataspace: i32,
     pub use_session_params: bool,
+    pub use_case: i64,
 }
 
 /// Ordered `configureStreams*` attempts:
@@ -466,32 +498,113 @@ pub fn configure_stream_plan(
             use_v2: true,
             dataspace: DATASPACE_UNKNOWN,
             use_session_params: has_session_params,
+            use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
         });
         push_unique(ConfigureAttempt {
             use_v2: true,
             dataspace: DATASPACE_JFIF,
             use_session_params: has_session_params,
+            use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
         });
-        push_unique(ConfigureAttempt { use_v2: true, dataspace: DATASPACE_UNKNOWN, use_session_params: false });
+        push_unique(ConfigureAttempt {
+            use_v2: true,
+            dataspace: DATASPACE_UNKNOWN,
+            use_session_params: false,
+            use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
+        });
     }
-    push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false });
+    push_unique(ConfigureAttempt {
+        use_v2: false,
+        dataspace: DATASPACE_JFIF,
+        use_session_params: false,
+        use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
+    });
     push_unique(ConfigureAttempt {
         use_v2: false,
         dataspace: DATASPACE_UNKNOWN,
         use_session_params: has_session_params,
+        use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
     });
-    push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: has_session_params });
+    push_unique(ConfigureAttempt {
+        use_v2: false,
+        dataspace: DATASPACE_JFIF,
+        use_session_params: has_session_params,
+        use_case: crate::meta::STREAM_USE_CASE_DEFAULT,
+    });
     plan
+}
+
+/// Targeted S26 Ultra UHD60 plan. AIDL already serializes stream useCase; only
+/// select VIDEO_RECORD when the *opened camera's* characteristics advertise it.
+/// If the fixed FPS range is a valid session key, never discard that session
+/// parameter on a fallback. All attempts remain normal YUV at the same geometry.
+pub fn configure_uhd60_stream_plan(
+    session_version: i32,
+    session_configurable: bool,
+    fixed_fps_session_key: bool,
+    video_record_use_case: bool,
+) -> Vec<ConfigureAttempt> {
+    use crate::meta::{STREAM_USE_CASE_DEFAULT, STREAM_USE_CASE_VIDEO_RECORD};
+    let mut attempts = Vec::new();
+    for use_case in [STREAM_USE_CASE_VIDEO_RECORD, STREAM_USE_CASE_DEFAULT] {
+        if use_case == STREAM_USE_CASE_VIDEO_RECORD && !video_record_use_case {
+            continue;
+        }
+        if session_version >= 3 && session_configurable {
+            for dataspace in [DATASPACE_UNKNOWN, DATASPACE_JFIF] {
+                attempts.push(ConfigureAttempt {
+                    use_v2: true,
+                    dataspace,
+                    use_session_params: fixed_fps_session_key,
+                    use_case,
+                });
+            }
+        }
+        for dataspace in [DATASPACE_JFIF, DATASPACE_UNKNOWN] {
+            attempts.push(ConfigureAttempt {
+                use_v2: false,
+                dataspace,
+                use_session_params: fixed_fps_session_key,
+                use_case,
+            });
+        }
+    }
+    attempts
+}
+
+/// Retain only the verified [60,60] request entry for configureStreams.
+/// Full RECORD templates may contain unrelated, unsupported session keys.
+/// Preserve metadata version and vendor ID. No unadvertised vendor overrides.
+pub fn uhd60_session_params(record: &[u8]) -> Option<Vec<u8>> {
+    use crate::meta::{find, CAM_META_INT32, CAM_TAG_AE_TARGET_FPS_RANGE};
+    let fps = find(record, CAM_TAG_AE_TARGET_FPS_RANGE).ok()?;
+    if fps.ty != CAM_META_INT32 || fps.count != 2 || fps.i32_at(0) != 60 || fps.i32_at(1) != 60 {
+        return None;
+    }
+    only_fps_session_params(record, 60)
+}
+
+/// Construct a fresh metadata envelope under the device template's version/vendor ID, containing
+/// only an explicitly supported standard session key, never all vendor preview template settings.
+fn only_fps_session_params(record: &[u8], fps: i32) -> Option<Vec<u8>> {
+    if fps <= 0 {
+        return None;
+    }
+    let mut empty = record.get(..48)?.to_vec();
+    for (off, value) in [(0, 48u32), (8, 0), (12, 0), (16, 0), (20, 48), (24, 0), (28, 0), (32, 48), (36, 0)] {
+        empty[off..off + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    patch_camera_metadata(&empty, &[MetaOverride::i32s(crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE, &[fps; 2])])
 }
 
 fn put_output_stream(
     p: &mut impl Parcel,
     id: i32,
-    width: i32,
-    height: i32,
+    (width, height): (i32, i32),
     physical_camera_id: &str,
     dataspace: i32,
-    format: i32,
+    (format, consumer_usage): (i32, i64),
+    use_case: i64,
 ) {
     let stream = put_begin(p); //   Stream
     p.write_i32(id); //     id
@@ -499,7 +612,7 @@ fn put_output_stream(
     p.write_i32(width);
     p.write_i32(height);
     p.write_i32(format);
-    p.write_i64(USAGE_CPU_READ_OFTEN); //     usage: the consumer's
+    p.write_i64(consumer_usage); //     usage: the consumer's
     p.write_i32(dataspace);
     p.write_i32(0); //     rotation 0
     p.write_string(physical_camera_id); //     physicalCameraId
@@ -507,7 +620,7 @@ fn put_output_stream(
     p.write_i32(-1); //     groupId: none
     p.write_i32_array(&[0]); //     sensorPixelModesUsed: DEFAULT
     p.write_i64(1); //     dynamicRangeProfile STANDARD
-    p.write_i64(0); //     useCase DEFAULT
+    p.write_i64(use_case); //     requested standard useCase
     p.write_i32(-1); //     colorSpace: unspecified
     put_end(p, stream);
 }
@@ -519,13 +632,33 @@ pub fn write_stream_configuration(p: &mut impl Parcel, spec: &StreamConfigSpec<'
 }
 
 fn write_configuration_with_still_format(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>, format: i32) {
+    write_configuration_with_use_case(p, spec, format, crate::meta::STREAM_USE_CASE_DEFAULT);
+}
+
+fn write_configuration_with_use_case(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>, format: i32, use_case: i64) {
     let config = put_begin(p); // StreamConfiguration
     p.write_i32(if spec.still.is_some() { 2 } else { 1 }); //   streams
-    put_output_stream(p, 0, spec.width, spec.height, spec.physical_camera_id, spec.dataspace, FORMAT_YCBCR_420_888);
+    put_output_stream(
+        p,
+        0,
+        (spec.width, spec.height),
+        spec.physical_camera_id,
+        spec.dataspace,
+        (FORMAT_YCBCR_420_888, USAGE_CPU_READ_OFTEN),
+        use_case,
+    );
     if let Some((sw, sh)) = spec.still {
         // Camera3 requires HAL_DATASPACE_ARBITRARY for raw sensor data.
         let dataspace = if format == FORMAT_YCBCR_420_888 { spec.dataspace } else { 1 };
-        put_output_stream(p, STILL_STREAM, sw, sh, spec.physical_camera_id, dataspace, format);
+        put_output_stream(
+            p,
+            STILL_STREAM,
+            (sw, sh),
+            spec.physical_camera_id,
+            dataspace,
+            (format, USAGE_CPU_READ_OFTEN),
+            crate::meta::STREAM_USE_CASE_DEFAULT,
+        );
     }
     p.write_i32(0); //   operationMode NORMAL_MODE
     put_metadata(p, spec.session_params); //   sessionParams
@@ -584,6 +717,13 @@ fn write_request_outputs(p: &mut impl Parcel, frame: u32, settings: &[u8], outpu
     put_end(p, s);
 }
 
+/// ICameraDeviceSession::processCaptureRequest returns the number of successfully
+/// accepted requests after the Binder status. We always send a single request.
+#[cfg(any(target_os = "android", test))]
+fn accepted_single_request(reply: &mut impl Parcel) -> bool {
+    reply.read_i32() == Some(1)
+}
+
 /// processCaptureRequest's arguments: one CaptureRequest of `frame` with its settings (empty = as the request
 /// before) and one output buffer, and no caches to remove.
 pub fn write_request(p: &mut impl Parcel, frame: u32, settings: &[u8], buffer: RequestBuffer<'_>) {
@@ -605,8 +745,43 @@ pub fn write_still_request(
     p.write_i32(0); // cachesToRemove: none
 }
 
-/// Reads a NativeHandle that holds a fence and waits for it (at most a second).
-fn wait_fence(p: &mut impl Parcel) {
+/// PRIVATE structured parcel reader; respect both the child's declared extent
+/// and the enclosing parcelable. A non-null marker other than 1 is not a
+/// valid NDK parcelable envelope.
+fn strict_begin(p: &mut impl Parcel, outer: i32) -> Option<i32> {
+    if outer.checked_sub(p.position())? < 8 || p.read_i32()? != 1 {
+        return None;
+    }
+    let start = p.position();
+    let size = p.read_i32()?;
+    let end = start.checked_add(size)?;
+    (size >= 4 && size % 4 == 0 && end <= outer).then_some(end)
+}
+
+fn strict_skip(p: &mut impl Parcel, outer: i32) -> bool {
+    strict_begin(p, outer).is_some_and(|end| p.set_position(end))
+}
+
+#[cfg(any(target_os = "android", test))]
+fn strict_metadata(p: &mut impl Parcel, outer: i32) -> Option<Vec<u8>> {
+    let end = strict_begin(p, outer)?;
+    let start = p.position();
+    if end.checked_sub(start)? < 4 {
+        return None;
+    }
+    // Byte array size in AIDL precedes its four-byte-aligned payload. Check it
+    // before the parcel allocator runs, and never consume the next field.
+    let count = p.read_i32()?;
+    if !(0..=2 << 20).contains(&count) || ((count + 3) & !3) > end - p.position() || !p.set_position(start) {
+        return None;
+    }
+    let bytes = p.read_bytes()?;
+    (bytes.len() == count as usize && p.position() <= end && p.set_position(end)).then_some(bytes)
+}
+
+/// Historical AIDL compatibility path: leave CPU-readable preview/still polling
+/// and picture-status interpretation unchanged. PRIVATE never calls this helper.
+fn wait_legacy_fence(p: &mut impl Parcel) {
     let Some(end) = get_begin(p) else { return };
     if let Some(count) = p.read_i32() {
         for _ in 0..count.clamp(0, 4) {
@@ -624,6 +799,83 @@ fn wait_fence(p: &mut impl Parcel) {
     p.set_position(end);
 }
 
+/// A camera3 release fence is either an explicitly empty NativeHandle, or one
+/// sync-file FD and no ints. Nothing may sample/reuse a PRIVATE buffer after a
+/// malformed, unsignalled, or error fence. Its FD (owned via the binder parcel)
+/// is closed on every path; EINTR cannot extend the original deadline.
+fn wait_fence(p: &mut impl Parcel, buffer_end: i32) -> bool {
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+    let Some(end) = strict_begin(p, buffer_end) else { return false };
+    if p.position() >= end {
+        return false;
+    }
+    let fd = match p.read_i32() {
+        Some(0) => None,
+        Some(1) if p.position() < end => match p.read_fd() {
+            // SAFETY: read_fd transfers ownership to its caller; nonnegative FD.
+            Some(fd) if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if p.position() >= end || p.read_i32() != Some(0) || p.position() > end || !p.set_position(end) {
+        return false;
+    }
+    let Some(fd) = fd else { return true };
+    private_fence::wait(fd.as_fd())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn highres_rear_members(members: &[(String, crate::proto::Role)]) -> bool {
+    use crate::proto::Role;
+    members.len() == 4
+        && [("2", Role::Ultrawide), ("5", Role::Wide), ("6", Role::Tele3), ("7", Role::Tele5)]
+            .iter()
+            .all(|&(id, role)| members.iter().any(|(actual, r)| actual == id && *r == role))
+}
+
+/// A single high-res shutter. A dual-output request can lose only its
+/// ordinary preview (the measured Samsung HAL behavior), not the still.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct HighresShutter {
+    frame: Option<u32>,
+    preview: Option<bool>,
+    preview_error: bool,
+    delivered: bool,
+}
+#[cfg(any(target_os = "android", test))]
+impl HighresShutter {
+    fn arm(&mut self, frame: u32) -> bool {
+        if self.frame.is_some() && !self.delivered {
+            return false;
+        }
+        *self = Self { frame: Some(frame), ..Self::default() };
+        true
+    }
+    fn notify(&mut self, frame: u32, stream: i32, code: i32) -> bool {
+        if self.frame != Some(frame) || stream != 0 || code != 4 || self.preview == Some(true) || self.preview_error {
+            return false;
+        }
+        self.preview_error = true;
+        true
+    }
+    fn result(&mut self, frame: u32, stream: i32, picture: bool) -> bool {
+        if self.frame == Some(frame) && stream == 0 {
+            if self.preview.is_some() || (picture && self.preview_error) {
+                return false;
+            }
+            self.preview = Some(picture);
+            true
+        } else {
+            picture
+        }
+    }
+    fn preview_verified(&self, frame: u32) -> bool {
+        self.frame == Some(frame) && self.preview.is_some_and(|picture| picture != self.preview_error)
+    }
+}
+
 /// A buffer the HAL gave back: its id (1.. are ours), the frame, whether it holds a picture of a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
@@ -632,28 +884,54 @@ pub struct Returned {
     pub stream: i32,
     pub frame: u32,
     pub picture: bool,
+    /// Only the strict PRIVATE parser can attest a signalled (or empty) release fence.
+    /// False must quarantine that pool item; legacy callers continue to use picture.
+    pub fence_ready: bool,
     pub result: bool,
 }
 
 /// One StreamBuffer of a result (`with_picture`) or of returnStreamBuffers, handed to `done`. False when the parcel
 /// is broken.
-fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done: &mut impl FnMut(Returned)) -> bool {
-    let Some(end) = get_begin(p) else { return false };
+fn take_stream_buffer<const STRICT: bool>(
+    p: &mut impl Parcel,
+    frame: u32,
+    with_picture: bool,
+    done: &mut impl FnMut(Returned),
+) -> bool {
+    let Some(end) = (if STRICT { strict_begin(p, i32::MAX) } else { get_begin(p) }) else { return false };
     let mut id = 0;
     let mut stream = -1;
     let mut status = 1;
     let ok = (|| {
+        if STRICT && end - p.position() < 12 {
+            return None;
+        }
         stream = p.read_i32()?;
         id = p.read_i64()?;
-        skip_parcelable(p).then_some(())?;
+        (if STRICT { strict_skip(p, end) } else { skip_parcelable(p) }).then_some(())?;
+        if STRICT && end - p.position() < 4 {
+            return None;
+        }
         status = p.read_i32()?;
-        skip_parcelable(p).then_some(())
+        (if STRICT { strict_skip(p, end) } else { skip_parcelable(p) }).then_some(())
     })()
     .is_some();
-    if ok {
-        wait_fence(p);
-    }
-    done(Returned { id, stream, frame, picture: ok && with_picture && status == 0, result: with_picture });
+    let fence_ready = if STRICT {
+        ok && p.position() < end && wait_fence(p, end)
+    } else {
+        if ok && p.position() < end {
+            wait_legacy_fence(p);
+        }
+        false // unverified, not used for legacy pool accounting
+    };
+    done(Returned {
+        id,
+        stream,
+        frame,
+        picture: ok && (!STRICT || fence_ready) && with_picture && status == 0,
+        fence_ready,
+        result: with_picture,
+    });
     p.set_position(end)
 }
 
@@ -663,7 +941,15 @@ pub enum Notify {
     /// ShutterMsg { frameNumber, timestamp, readoutTimestamp }
     Shutter { frame: u32, time: u64 },
     /// ErrorMsg { frameNumber, errorStreamId, errorCode }: 1 device, 2 request, 3 result, 4 buffer
-    Error { frame: i32, code: i32 },
+    Error { frame: i32, stream: i32, code: i32 },
+}
+
+fn notify_payload(p: &mut impl Parcel, tag: i32) -> Option<Notify> {
+    match tag {
+        0 => Some(Notify::Error { frame: p.read_i32()?, stream: p.read_i32()?, code: p.read_i32()? }),
+        1 => Some(Notify::Shutter { frame: p.read_i32()? as u32, time: p.read_i64()? as u64 }),
+        _ => None,
+    }
 }
 
 /// notify(NotifyMsg[]): the messages, as far as the parcel can be read.
@@ -677,25 +963,51 @@ pub fn read_notify(p: &mut impl Parcel) -> Vec<Notify> {
             }
             let tag = p.read_i32()?;
             let end = get_begin(p)?;
-            let frame = p.read_i32()?;
-            let msg = match tag {
-                1 => Some(Notify::Shutter { frame: frame as u32, time: p.read_i64()? as u64 }),
-                0 => {
-                    let _stream = p.read_i32();
-                    let code = p.read_i32().unwrap_or(0);
-                    Some(Notify::Error { frame, code })
-                }
-                _ => None,
+            // Both known alternatives require twelve payload bytes; never borrow
+            // a missing stream ID or error code from the next NotifyMsg parcel.
+            let msg = if end.saturating_sub(p.position()) >= 12 && matches!(tag, 0 | 1) {
+                Some(notify_payload(p, tag)?)
+            } else {
+                None
             };
             Some((msg, end))
         })();
         let Some((msg, end)) = msg else { break };
-        out.extend(msg);
         if !p.set_position(end) {
             break;
         }
+        out.extend(msg);
     }
     out
+}
+
+/// The live PRIVATE route cannot ignore a malformed notification and keep
+/// waiting for a shutter or an error that would retire its buffer lease.
+pub fn read_notify_strict(p: &mut impl Parcel) -> Option<Vec<Notify>> {
+    let count = p.read_i32()?;
+    if !(0..=128).contains(&count) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if p.read_i32()? != 1 {
+            return None;
+        }
+        let tag = p.read_i32()?;
+        let end = strict_begin(p, i32::MAX)?;
+        if end - p.position() < 12 {
+            return None;
+        }
+        let msg = notify_payload(p, tag)?;
+        if matches!(msg, Notify::Shutter { time, .. } if time == 0 || time > i64::MAX as u64) {
+            return None;
+        }
+        if p.position() > end || !p.set_position(end) {
+            return None;
+        }
+        out.push(msg);
+    }
+    Some(out)
 }
 
 /// processCaptureResult(CaptureResult[]): each result's output buffers, handed to `done` in order.
@@ -750,7 +1062,7 @@ fn read_results_with_physical(
         // wire. Apply it before handing the associated RAW image to the sink.
         let mut pending = [None; 2];
         for slot in 0..buffers.max(0) {
-            if !take_stream_buffer(p, frame as u32, true, &mut |r| {
+            if !take_stream_buffer::<false>(p, frame as u32, true, &mut |r| {
                 if let Some(entry) = pending.get_mut(slot as usize) {
                     *entry = Some(r);
                 } else {
@@ -799,15 +1111,217 @@ fn read_results_with_physical(
     }
 }
 
+// Must match the widest managed pending window; only stopped split callers
+// request this bound. The parser cannot depend on Android-only tracker types.
+#[cfg(any(target_os = "android", test))]
+const MAX_EXTENDED_DRAIN_ROWS: usize = 24;
+
+/// A bufferless ERROR response while draining an extended managed window
+/// must not introduce a new handle, fence, or usable buffer. Only the exact
+/// NativeHandle empty representation is accepted for such placeholders.
+#[cfg(any(target_os = "android", test))]
+fn strict_empty_native_handle(p: &mut impl Parcel, outer: i32) -> bool {
+    let Some(end) = strict_begin(p, outer) else { return false };
+    end - p.position() == 8 && p.read_i32() == Some(0) && p.read_i32() == Some(0)
+}
+
+/// PRIVATE callback: a malformed result parcel must terminate the session, not
+/// silently strand a slot. Parse the bounded callback before dispatching
+/// buffers and metadata; a short child cannot manufacture evidence from its
+/// neighbour. Every explicit release fence is independently verified.
+#[cfg(any(target_os = "android", test))]
+fn read_split_results(
+    p: &mut impl Parcel,
+    on_meta: &mut impl FnMut(u32, Option<&str>, Option<u32>, i64, &[u8]),
+    done: &mut impl FnMut(Returned),
+    extended_drain: bool,
+) -> bool {
+    struct Metadata {
+        frame: u32,
+        physical: Option<String>,
+        partial: Option<u32>,
+        size: i64,
+        bytes: Vec<u8>,
+    }
+    let parsed = (|| {
+        let count = p.read_i32()?;
+        if !(0..=128).contains(&count) {
+            return None;
+        }
+        let mut metadata = Vec::<Metadata>::new();
+        let mut inline_total = 0usize;
+        let mut returned = Vec::<Returned>::new();
+        let mut output_rows = 0usize;
+        // FLUSH may legally batch error rows for captures whose buffers were
+        // never requested: bufferId==0 means no buffer (StreamBuffer.aidl).
+        // This is not additional physical ownership. Only the stopped widened
+        // route can receive 12*2 rows; active/legacy strict retains 16.
+        let max_output_rows = if extended_drain { MAX_EXTENDED_DRAIN_ROWS } else { 16 };
+        let mut drain_targets = Vec::<(u32, i32)>::new();
+        for _ in 0..count {
+            let end = strict_begin(p, i32::MAX)?;
+            if end - p.position() < 12 {
+                return None;
+            }
+            let frame = p.read_i32()? as u32;
+            let fmq_size = p.read_i64()?;
+            if !(0..=2 << 20).contains(&fmq_size) {
+                return None;
+            }
+            let bytes = strict_metadata(p, end)?;
+            inline_total = inline_total.checked_add(bytes.len())?;
+            if inline_total > 2 << 20 || metadata.len() >= 256 {
+                return None;
+            }
+            metadata.push(Metadata { frame, physical: None, partial: None, size: fmq_size, bytes });
+            if end - p.position() < 4 {
+                return None;
+            }
+            let buffers = p.read_i32()?;
+            if !(0..=2).contains(&buffers) || output_rows + buffers as usize > max_output_rows {
+                return None;
+            }
+            output_rows += buffers as usize;
+            for _ in 0..buffers {
+                let start = p.position();
+                let child = strict_begin(p, end)?;
+                if extended_drain {
+                    if child - p.position() < 12 {
+                        return None;
+                    }
+                    let stream = p.read_i32()?;
+                    let id = p.read_i64()?;
+                    if !matches!(stream, private_video::PREVIEW_STREAM | private_video::RECORD_STREAM)
+                        || drain_targets.contains(&(frame, stream))
+                    {
+                        return None;
+                    }
+                    drain_targets.push((frame, stream));
+                    if id == 0 {
+                        // No physical slot; this capture never got a gralloc
+                        // loan. BufferStatus.ERROR == 1, no handle/fences.
+                        if !strict_empty_native_handle(p, child)
+                            || child - p.position() < 4
+                            || p.read_i32() != Some(1)
+                            || !strict_empty_native_handle(p, child)
+                            || !strict_empty_native_handle(p, child)
+                            || p.position() != child
+                        {
+                            return None;
+                        }
+                        continue; // never dispatch an unloaned ID to the slot ledger
+                    }
+                    // The exact widened session has 8+8 physical slots and
+                    // never loans again after stop starts. Retain the actual
+                    // handle/fence parser and the original real-buffer limit.
+                    let valid = match stream {
+                        private_video::PREVIEW_STREAM => (1..=8).contains(&id),
+                        private_video::RECORD_STREAM => (9..=16).contains(&id),
+                        _ => false,
+                    };
+                    if !valid || returned.len() >= 16 || returned.iter().any(|r| r.id == id) {
+                        return None;
+                    }
+                }
+                if !p.set_position(start) || !take_stream_buffer::<true>(p, frame, true, &mut |r| returned.push(r)) {
+                    return None;
+                }
+            }
+            if p.position() < end {
+                // inputBuffer, partialResult, physicalCameraMetadata.
+                // The split path has no input stream.
+                let input_end = strict_begin(p, end)?;
+                if input_end - p.position() < 12
+                    || p.read_i32() != Some(-1)
+                    || p.read_i64() != Some(0)
+                    || !p.set_position(input_end)
+                    || end - p.position() < 4
+                {
+                    return None;
+                }
+                let partial = u32::try_from(p.read_i32()?).ok().filter(|&n| n != 0);
+                // The latest metadata row belongs to this capture's top-level
+                // result. Old parcels with no boundary remain unknown.
+                metadata.last_mut()?.partial = partial;
+                if p.position() < end {
+                    if end - p.position() < 4 {
+                        return None;
+                    }
+                    let n = p.read_i32()?;
+                    if !(0..=crate::meta::CAM_MAX_LIST as i32).contains(&n) {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        let child = strict_begin(p, end)?;
+                        if child - p.position() < 8 {
+                            return None;
+                        }
+                        let size = p.read_i64()?;
+                        if !(0..=2 << 20).contains(&size) {
+                            return None;
+                        }
+                        let id = p.read_nullable_string()??;
+                        if id.is_empty() || p.position() > child {
+                            return None;
+                        }
+                        let bytes = strict_metadata(p, child)?;
+                        inline_total = inline_total.checked_add(bytes.len())?;
+                        if inline_total > 2 << 20 || metadata.len() >= 256 || !p.set_position(child) {
+                            return None;
+                        }
+                        metadata.push(Metadata { frame, physical: Some(id), partial, size, bytes });
+                    }
+                }
+            }
+            if p.position() > end || !p.set_position(end) {
+                return None;
+            }
+        }
+        Some((metadata, returned))
+    })();
+    let Some((metadata, returned)) = parsed else {
+        return false;
+    };
+    // FMQ records are drained in their original order, before corresponding
+    // buffer publication. No field from a broken callback can be published.
+    for m in metadata {
+        on_meta(m.frame, m.physical.as_deref(), m.partial, m.size, &m.bytes);
+    }
+    for r in returned {
+        done(r);
+    }
+    true
+}
+
 /// returnStreamBuffers(StreamBuffer[]): unused buffers coming back.
 pub fn read_returned(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
     if let Some(count) = p.read_i32() {
         for _ in 0..count.max(0) {
-            if !take_stream_buffer(p, 0, false, done) {
+            if !take_stream_buffer::<false>(p, 0, false, done) {
                 break;
             }
         }
     }
+}
+
+/// PRIVATE returnStreamBuffers: even an unused buffer must not be reused before release.
+pub fn read_returned_strict(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) -> bool {
+    let Some(count) = p.read_i32() else {
+        return false;
+    };
+    if !(0..=16).contains(&count) {
+        return false;
+    }
+    let mut pending = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if !take_stream_buffer::<true>(p, 0, false, &mut |r| pending.push(r)) {
+            return false;
+        }
+    }
+    for r in pending {
+        done(r);
+    }
+    true
 }
 
 /// requestStreamBuffers(BufferRequest[]): (stream, buffers wanted), at most 4.
@@ -826,6 +1340,36 @@ pub fn read_buffer_requests(p: &mut impl Parcel) -> Vec<(i32, i32)> {
         }
     }
     out
+}
+
+fn valid_private_requests(rows: &[(i32, i32)]) -> bool {
+    (1..=2).contains(&rows.len())
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(i, &(stream, count))| stream >= 0 && count > 0 && !rows[..i].iter().any(|&(id, _)| id == stream))
+}
+
+/// The diagnostic's two output lanes cannot receive repeated stream IDs,
+/// empty/negative requests or truncated child records. Never manufacture a
+/// shorter, successful array from the readable prefix of a malformed parcel.
+pub fn read_buffer_requests_strict(p: &mut impl Parcel) -> Option<Vec<(i32, i32)>> {
+    let count = p.read_i32()?;
+    if !(1..=2).contains(&count) {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let end = strict_begin(p, i32::MAX)?;
+        if !(8..=4092).contains(&(end - p.position())) {
+            return None;
+        }
+        rows.push((p.read_i32()?, p.read_i32()?));
+        if !p.set_position(end) {
+            return None;
+        }
+    }
+    valid_private_requests(&rows).then_some(rows)
 }
 
 /// One of our buffers as the HAL holds it.
@@ -886,9 +1430,92 @@ pub fn write_buffer_replies<'a>(
     out.set_position(end);
 }
 
+/// PRIVATE's managed-buffer callback matches the AIDL v3 global/per-stream status contract.
+/// The limits are (managed stream ID, HAL-reported maxBuffers, buffers still owned by HAL).
+/// A local consumer's held slot is not a HAL-owned buffer, but remains unavailable for allocation.
+pub fn write_buffer_replies_private<'a>(
+    out: &mut impl Parcel,
+    requests: &[(i32, i32)],
+    running: bool,
+    limits: &[(i32, i32, i32)],
+    buffers: &mut [BufferState],
+    handle: impl Fn(usize) -> Option<&'a NativeHandle>,
+) -> i32 {
+    // AIDL BufferRequestStatus (OK=0, FAILED_PARTIAL=1, FAILED_CONFIGURING=2,
+    // FAILED_ILLEGAL_ARGUMENTS=3, FAILED_UNKNOWN=4).
+    // Invalid requests cannot transfer a subset of buffers.
+    let invalid = !valid_private_requests(requests)
+        || limits.iter().enumerate().any(|(i, &(stream, max, held))| {
+            stream < 0 || max <= 0 || held < 0 || held > max || limits[..i].iter().any(|&(id, _, _)| id == stream)
+        });
+    if invalid || (running && requests.iter().any(|&(id, _)| !limits.iter().any(|&(s, _, _)| s == id))) {
+        out.write_i32(3);
+        out.write_i32(0);
+        return 3;
+    }
+    if !running {
+        out.write_i32(2);
+        out.write_i32(0);
+        return 2;
+    }
+    let status_at = out.position();
+    out.write_i32(0);
+    out.write_i32(requests.len() as i32);
+    let mut succeeded = 0;
+    for &(stream, wanted) in requests {
+        let &(_, max, held) = limits.iter().find(|&&(id, _, _)| id == stream).expect("validated managed stream");
+        let ret = put_begin(out);
+        out.write_i32(stream);
+        out.write_i32(1); // StreamBuffersVal: nonnull
+        let slots: Vec<_> = buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| !slot.held && slot.stream == stream)
+            .take(wanted as usize)
+            .map(|(i, slot)| (i, if slot.sent { None } else { handle(i) }))
+            .collect();
+        let error = if i64::from(held) + i64::from(wanted) > i64::from(max) {
+            Some(2) // MAX_BUFFER_EXCEEDED: use the true negotiated maximum, not the local cap
+        } else if slots.len() != wanted as usize {
+            Some(1) // NO_BUFFER_AVAILABLE: local slots are occupied or fewer than requested
+        } else if slots.iter().any(|&(i, h)| !buffers[i].sent && h.is_none()) {
+            Some(4) // UNKNOWN_ERROR: a new buffer's native handle is unavailable
+        } else {
+            None
+        };
+        if let Some(code) = error {
+            out.write_i32(0);
+            out.write_i32(code);
+        } else {
+            out.write_i32(1); // buffers
+            out.write_i32(wanted);
+            for (i, h) in slots {
+                put_stream_buffer(out, stream, i as i64 + 1, h);
+                (buffers[i].held, buffers[i].sent) = (true, true);
+            }
+            succeeded += 1;
+        }
+        put_end(out, ret);
+    }
+    let status = if succeeded == requests.len() {
+        0
+    } else if succeeded > 0 {
+        1
+    } else {
+        4
+    };
+    let end = out.position();
+    out.set_position(status_at);
+    out.write_i32(status);
+    out.set_position(end);
+    status
+}
+
 /// What configureStreams answered of the stream (HalStream).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HalStream {
+    /// Positive physical ID echo from this stream. Empty/missing is allowed for ordinary capture, not proof for a probe.
+    pub member_confirmed: bool,
     pub format: i32,
     pub producer: i64,
     pub consumer: i64,
@@ -896,35 +1523,81 @@ pub struct HalStream {
     pub hal_buffers: bool,
 }
 
-fn read_one_hal_stream(p: &mut impl Parcel) -> Option<(i32, HalStream)> {
+fn read_one_hal_stream(p: &mut impl Parcel, expected_member: Option<&str>, strict: bool) -> Option<(i32, HalStream)> {
     let end = get_begin(p)?;
     let id = p.read_i32()?;
     let mut s =
         HalStream { format: p.read_i32()?, producer: p.read_i64()?, consumer: p.read_i64()?, ..Default::default() };
     s.max_buffers = p.read_i32()?;
+    // Some("") is the new positively unbound route. A legacy reply omitting the
+    // field cannot prove it. None still preserves old helper compatibility.
+    let mut conflicting_member = expected_member == Some("");
     let rest = (|| {
+        (p.position() < end).then_some(())?;
         p.read_i32()?; // overrideDataSpace
-        p.read_string()?; // physicalCameraId
+        (p.position() < end).then_some(())?;
+        let member = p.read_nullable_string()?; // HalStream.physicalCameraId
+        if expected_member == Some("") && member.is_none() {
+            return None; // A null/missing field is not an explicit empty (unbound) camera ID.
+        }
+        let member = member.unwrap_or_default();
+        (p.position() <= end).then_some(())?;
+        // No echo is not contrary evidence. Never accept an affirmative *different*
+        // member for a physical selection, including on the separate still output.
+        s.member_confirmed = expected_member.is_some_and(|expected| !member.is_empty() && member == expected);
+        conflicting_member = expected_member.is_some_and(|expected| !member.is_empty() && member != expected);
+        (p.position() < end).then_some(())?;
         p.read_bool()?; // supportOffline
         if p.position() < end {
-            s.hal_buffers = p.read_bool().unwrap_or(false);
+            s.hal_buffers = if strict { p.read_bool()? } else { p.read_bool().unwrap_or(false) };
         }
         Some(())
     })();
-    let _ = rest;
+    if strict && (rest.is_none() || p.position() > end) {
+        return None;
+    }
     let _ = p.set_position(end);
-    Some((id, s))
+    (!conflicting_member).then_some((id, s))
 }
 
 /// configureStreams' answer for 1..=4 configured streams: `(stream_id, HalStream)` pairs.
 pub fn read_hal_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
+    read_hal_streams_for(p, None, false)
+}
+
+fn read_hal_streams_for(
+    p: &mut impl Parcel,
+    expected_member: Option<&str>,
+    logical_photo: bool,
+) -> Option<Vec<(i32, HalStream)>> {
+    read_hal_streams_for_checked(p, expected_member, logical_photo, false)
+}
+
+fn read_hal_streams_for_checked(
+    p: &mut impl Parcel,
+    expected_member: Option<&str>,
+    logical_photo: bool,
+    strict: bool,
+) -> Option<Vec<(i32, HalStream)>> {
     let count = p.read_i32()?;
-    if !(1..=4).contains(&count) {
+    // Unbound Video is exactly [0]; unbound Photo is exactly [0, STILL_STREAM].
+    // A bound, missing, extra or duplicate stream is not proof of the requested session.
+    let logical = expected_member == Some("");
+    if !(1..=4).contains(&count) || (logical && count != if logical_photo { 2 } else { 1 }) {
         return None;
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        out.push(read_one_hal_stream(p)?);
+        let row = read_one_hal_stream(p, expected_member, strict)?;
+        if logical
+            && (row.0 != 0 && !(logical_photo && row.0 == STILL_STREAM) || out.iter().any(|(id, _)| *id == row.0))
+        {
+            return None;
+        }
+        if logical_photo && (row.1.max_buffers <= 0 || row.1.format != FORMAT_YCBCR_420_888) {
+            return None;
+        }
+        out.push(row);
     }
     Some(out)
 }
@@ -939,8 +1612,28 @@ pub fn read_hal_stream(p: &mut impl Parcel) -> Option<HalStream> {
 
 /// configureStreamsV2's answer (AIDL v3+) for 1..=4 configured streams: `ConfigureStreamsRet { HalStream[] halStreams }`.
 pub fn read_configure_streams_ret_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
+    read_configure_streams_ret_for(p, None, false)
+}
+
+fn read_configure_streams_ret_for(
+    p: &mut impl Parcel,
+    expected_member: Option<&str>,
+    logical_photo: bool,
+) -> Option<Vec<(i32, HalStream)>> {
+    read_configure_streams_ret_for_checked(p, expected_member, logical_photo, false)
+}
+
+fn read_configure_streams_ret_for_checked(
+    p: &mut impl Parcel,
+    expected_member: Option<&str>,
+    logical_photo: bool,
+    strict: bool,
+) -> Option<Vec<(i32, HalStream)>> {
     let end = get_begin(p)?;
-    let streams = read_hal_streams(p)?;
+    let streams = read_hal_streams_for_checked(p, expected_member, logical_photo, strict)?;
+    if strict && p.position() > end {
+        return None;
+    }
     let _ = p.set_position(end);
     Some(streams)
 }
@@ -1126,8 +1819,17 @@ pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Ve
 // ---- Camera2 capture-request metadata tags (verified against Android NDK 28 NdkCameraMetadataTags.h) ------------
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod fmq;
+mod private_fence;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "backend_hal/private_gpu_layout.rs"]
+mod private_gpu_layout;
+#[cfg(any(target_os = "android", test))]
+mod private_telemetry;
+pub mod private_video;
 pub mod quality;
 pub(crate) mod raw;
+#[cfg(any(target_os = "android", test))]
+pub(super) mod split_tracker;
 pub const TAG_CONTROL_AE_EXPOSURE_COMPENSATION: u32 = 0x0001_0001; // int32
 pub const TAG_CONTROL_AE_LOCK: u32 = 0x0001_0002; // byte (0=OFF, 1=ON)
 pub const TAG_CONTROL_AE_MODE: u32 = 0x0001_0003; // byte (0=OFF, 1=ON, 2=ON_AUTO_FLASH, 3=ON_ALWAYS_FLASH)
@@ -1144,13 +1846,58 @@ pub const TAG_CONTROL_AF_STATE: u32 = 0x0001_0020; // byte
 pub const TAG_CONTROL_ZOOM_RATIO: u32 = 0x0001_002f; // float
 /// `ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`: the physical lens a logical camera's frame came from (a NUL-ended
 /// byte string such as "2").
-pub const TAG_LOGICAL_ACTIVE_PHYSICAL_ID: u32 = 0x001a_0001;
+pub const TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID: u32 = 0x001a_0002;
+
+/// A missing tag can arrive in another partial result. Malformed IDs are not usable evidence.
+#[cfg(any(target_os = "android", test))]
+fn active_physical_id(metadata: &[u8]) -> Result<&str, crate::meta::MetaError> {
+    use crate::meta::{find, MetaError, CAM_META_BYTE};
+    let value = find(metadata, TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?;
+    if value.ty != CAM_META_BYTE || !(2..=128).contains(&value.count) {
+        return Err(MetaError::Invalid);
+    }
+    std::ffi::CStr::from_bytes_with_nul(value.data).ok().and_then(|v| v.to_str().ok()).ok_or(MetaError::Invalid)
+}
+
 pub const TAG_FLASH_MODE: u32 = 0x0004_0002; // byte (0=OFF, 1=SINGLE, 2=TORCH)
 pub const TAG_LENS_FOCUS_DISTANCE: u32 = 0x0008_0003; // float (diopters)
 pub const TAG_LENS_STATE: u32 = 0x0008_0009; // byte (0=STATIONARY, 1=MOVING)
 pub const TAG_SCALER_CROP_REGION: u32 = 0x000d_0000; // int32[4] ([x, y, width, height])
 pub const TAG_SENSOR_EXPOSURE_TIME: u32 = 0x000e_0000; // int64 (nanoseconds)
 pub const TAG_SENSOR_SENSITIVITY: u32 = 0x000e_0002; // int32 (ISO)
+
+#[cfg(any(target_os = "android", test))]
+mod logical_frames;
+
+#[cfg(any(target_os = "android", test))]
+struct ActivePhysicalTrace {
+    last: String,
+    frame: Option<u32>,
+    emitted: u8,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl ActivePhysicalTrace {
+    const fn new() -> Self {
+        Self { last: String::new(), frame: None, emitted: 0 }
+    }
+
+    /// Only ordered, valid logical results are evidence. Missing tags, partial results and
+    /// individual physical result records do not establish a switch. Never affect routing.
+    fn observe<'a>(&mut self, frame: u32, physical_record: Option<&str>, metadata: &'a [u8]) -> Option<&'a str> {
+        if physical_record.is_some() || self.emitted >= 8 || self.frame.is_some_and(|last| frame <= last) {
+            return None;
+        }
+        let id = active_physical_id(metadata).ok()?;
+        self.frame = Some(frame);
+        if self.last == id {
+            return None;
+        }
+        id.clone_into(&mut self.last);
+        self.emitted += 1;
+        Some(id)
+    }
+}
 
 const META_TYPE_SIZE: [usize; 6] = [1, 4, 4, 8, 8, 8];
 const META_FLAG_SORTED: u32 = 1;
@@ -1465,6 +2212,22 @@ impl ControlCaps {
         armed
     }
 
+    /// On grouped rear video, a generic control reset releases AF/AE/flash/etc but is not
+    /// a zoom of the shared logical lens. Do not accidentally restore the initial framing.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn apply_control_for_lane(
+        &self,
+        state: &mut crate::msg::ControlState,
+        command: crate::msg::CameraControl,
+        logical: bool,
+    ) {
+        let zoom = state.zoom_ratio;
+        self.apply_control(state, command);
+        if logical && matches!(command, crate::msg::CameraControl::Reset) {
+            state.zoom_ratio = zoom;
+        }
+    }
+
     /// Don't turn AE off on lenses that cannot honor the manual sensor requests.
     /// ControlState may have been replayed from a different lens.
     pub(crate) fn exposure_settings(&self, mut controls: crate::msg::ControlState) -> crate::msg::ControlState {
@@ -1718,8 +2481,6 @@ pub struct ResultAe {
     pub exposure_ns: i64,
     pub iso: i32,
     pub zoom_ratio: f32,
-    /// The physical lens the HAL says made the latest frame of a logical camera (its numeric id), when it says.
-    pub active_physical: Option<u32>,
     pub ae_state: u8,
     pub af_state: u8,
     /// Partial results can deliver AF and AE separately. A new timestamp
@@ -1741,7 +2502,6 @@ impl ResultAe {
             exposure_ns: 0,
             iso: 0,
             zoom_ratio: 0.0,
-            active_physical: None,
             ae_state: 0,
             af_state: 0,
             ae_state_frame: None,
@@ -1881,21 +2641,6 @@ impl ResultAe {
                 if z.is_finite() && z > 0.0 {
                     self.zoom_ratio = z;
                     self.frame = frame;
-                }
-            }
-        }
-        if let Ok(e) = find(meta, TAG_LOGICAL_ACTIVE_PHYSICAL_ID) {
-            if e.ty == CAM_META_BYTE && e.count >= 1 {
-                let digits: Vec<u8> = e.data.iter().copied().take_while(|b| b.is_ascii_digit()).collect();
-                let id = std::str::from_utf8(&digits).ok().and_then(|t| t.parse::<u32>().ok());
-                if id.is_some() && id != self.active_physical {
-                    crate::cam_log!(
-                        "active physical lens {} -> {} at zoom ratio {:.3} (frame {frame})",
-                        self.active_physical.map_or_else(|| "none".to_string(), |v| v.to_string()),
-                        id.unwrap_or(0),
-                        self.zoom_ratio
-                    );
-                    self.active_physical = id;
                 }
             }
         }
@@ -2110,6 +2855,14 @@ pub(crate) mod hidl_sensor;
 #[cfg(target_os = "android")]
 pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
+#[cfg(any(target_os = "android", test))]
+mod logical_topology;
+
+#[cfg(any(target_os = "android", test))]
+mod probe;
+#[cfg(any(target_os = "android", test))]
+mod shutter_join;
+
 #[cfg(not(target_os = "android"))]
 pub fn restore_cameraserver() {}
 
@@ -2127,6 +2880,17 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn only_one_processed_request_acknowledges_a_single_logical_submission() {
+        let mut p = Fake::default();
+        assert!(!accepted_single_request(&mut p)); // success status alone has no return value
+        for count in [0, -1, 2, 1] {
+            let mut p = Fake::default();
+            p.write_i32(count);
+            assert_eq!(accepted_single_request(p.rewind()), count == 1);
+        }
+    }
+
+    #[test]
     fn preview_retry_only_matches_explicit_hal_configuration_refusal() {
         for status in [1, 4] {
             assert!(preview_configuration_refused(CallFailure::Service { exception: -8, status }));
@@ -2139,6 +2903,120 @@ pub(crate) mod tests {
         }
         assert!(!preview_configuration_refused(CallFailure::Transaction(-libc::EBADMSG)));
         assert!(!preview_configuration_refused(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+    }
+
+    #[test]
+    fn named_s26u_physical_stream_never_retries_on_an_unbound_logical_parent() {
+        use crate::proto::Role::{Front, Other, Tele3, Tele5, Ultrawide, Wide};
+        let refused = CallFailure::Service { exception: -8, status: 4 };
+        for role in [Ultrawide, Wide, Tele3, Tele5, Front] {
+            for model in ["SM-S948B", "SM-S948U1"] {
+                let binding = StreamBinding::new(model, "member", role);
+                assert_eq!(binding.expected_member(), Some("member"));
+                assert!(!binding.allow_logical_retry(false, refused));
+            }
+            // Other models retain the existing preview-only compatibility path.
+            let legacy = StreamBinding::new("SM-S928B", "member", role);
+            assert_eq!(legacy.expected_member(), None);
+            assert!(legacy.allow_logical_retry(false, refused));
+            assert!(!legacy.allow_logical_retry(true, refused));
+        }
+        assert!(StreamBinding::new("SM-S948B", "member", Other).allow_logical_retry(false, refused));
+        assert!(!StreamBinding::new("SM-S928B", "", Wide).allow_logical_retry(false, refused));
+        assert!(!StreamBinding::new("SM-S928B", "member", Tele3)
+            .allow_logical_retry(false, CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+    }
+
+    #[test]
+    fn member_bound_reply_rejects_conflicting_preview_or_still_ids() {
+        #[derive(Clone, Copy)]
+        enum Echo<'a> {
+            Absent,
+            Null,
+            Id(&'a str),
+        }
+        use Echo::{Absent, Id, Null};
+        fn reply(rows: &[(i32, Echo<'_>)], wrap: bool) -> Fake {
+            let mut p = Fake::default();
+            let span = wrap.then(|| put_begin(&mut p));
+            p.write_i32(rows.len() as i32);
+            for &(stream, id) in rows {
+                let span = put_begin(&mut p);
+                p.write_i32(stream);
+                p.write_i32(FORMAT_YCBCR_420_888);
+                p.write_i64(0);
+                p.write_i64(0);
+                p.write_i32(3);
+                if !matches!(id, Absent) {
+                    p.write_i32(DATASPACE_JFIF);
+                    match id {
+                        Id(s) => p.write_string(s),
+                        Null => p.write_i32(-1),
+                        Absent => unreachable!(),
+                    }
+                    p.write_bool(false);
+                }
+                put_end(&mut p, span);
+            }
+            if let Some(span) = span {
+                put_end(&mut p, span);
+            }
+            p
+        }
+        for wrap in [false, true] {
+            let parse = |p: &mut Fake, expected: Option<&str>| {
+                if wrap {
+                    read_configure_streams_ret_for(p.rewind(), expected, false)
+                } else {
+                    read_hal_streams_for(p.rewind(), expected, false)
+                }
+            };
+            for (rows, ok) in [
+                (vec![(0, Id(""))], true),
+                (vec![(0, Id("52"))], false),
+                (vec![(0, Absent)], false),
+                (vec![(0, Null)], false),
+                (vec![(1, Id(""))], false),
+                (vec![(0, Id("")), (0, Id(""))], false),
+            ] {
+                assert_eq!(parse(&mut reply(&rows, wrap), Some("")).is_some(), ok);
+            }
+            for (rows, ok) in [
+                (vec![(STILL_STREAM, Id("")), (0, Id(""))], true),
+                (vec![(0, Id(""))], false),
+                (vec![(0, Id("")), (STILL_STREAM, Id("physical"))], false),
+                (vec![(0, Id("")), (STILL_STREAM, Absent)], false),
+                (vec![(0, Id("")), (STILL_STREAM, Null)], false),
+                (vec![(0, Id("")), (0, Id(""))], false),
+                (vec![(0, Id("")), (STILL_STREAM, Id("")), (2, Id(""))], false),
+            ] {
+                let mut p = reply(&rows, wrap);
+                let result = if wrap {
+                    read_configure_streams_ret_for(p.rewind(), Some(""), true)
+                } else {
+                    read_hal_streams_for(p.rewind(), Some(""), true)
+                };
+                assert_eq!(result.is_some(), ok);
+            }
+            assert!(parse(&mut reply(&[(0, Null)], wrap), None).is_some()); // Legacy behavior.
+            for (ids, ok) in [
+                (["", ""], true),
+                (["52", "52"], true),
+                (["", "52"], true),
+                (["58", "52"], false),
+                (["52", "58"], false),
+            ] {
+                let mut p = reply(&[(0, Id(ids[0])), (STILL_STREAM, Id(ids[1]))], wrap);
+                let checked = parse(&mut p, Some("52"));
+                assert_eq!(checked.is_some(), ok);
+                if let Some(rows) = checked {
+                    assert_eq!(rows[0].1.member_confirmed, ids[0] == "52");
+                    assert_eq!(rows[1].1.member_confirmed, ids[1] == "52");
+                }
+                assert!(parse(&mut p, None).is_some());
+                assert!(parse(&mut p, Some("")).is_none()); // Not the requested one-output logical tuple.
+            }
+        }
     }
 
     /// A parcel of 4-byte words in memory: i32 one word, i64 two, a bool a word, a string or byte array its length
@@ -2220,15 +3098,15 @@ pub(crate) mod tests {
         fn read_bool(&mut self) -> Option<bool> {
             self.read_i32().map(|v| v != 0)
         }
-        fn read_string(&mut self) -> Option<String> {
+        fn read_nullable_string(&mut self) -> Option<Option<String>> {
             let n = self.read_i32()?;
             if n < 0 {
-                return Some(String::new());
+                return Some(None);
             }
             if n > 256 {
                 return None;
             }
-            self.take(n as usize).map(|b| String::from_utf8_lossy(b).into_owned())
+            self.take(n as usize).map(|b| Some(String::from_utf8_lossy(b).into_owned()))
         }
         fn read_bytes(&mut self) -> Option<Vec<u8>> {
             let n = usize::try_from(self.read_i32()?).ok()?;
@@ -2332,14 +3210,14 @@ pub(crate) mod tests {
         }
         let mut got = Vec::new();
         read_results(p.rewind(), &mut |r| got.push(r));
-        let r = |id, frame, picture| Returned { id, stream: 0, frame, picture, result: true };
+        let r = |id, frame, picture| Returned { id, stream: 0, frame, picture, fence_ready: false, result: true };
         assert_eq!(got, [r(1, 4, true), r(2, 4, false), r(3, 5, true)]);
         let mut p = Fake::default();
         p.write_i32(1);
         returned_buffer(&mut p, 2, 0);
         let mut got = Vec::new();
         read_returned(p.rewind(), &mut |r| got.push(r));
-        assert_eq!(got, [Returned { id: 2, stream: 0, frame: 0, picture: false, result: false }]);
+        assert_eq!(got, [Returned { id: 2, stream: 0, frame: 0, picture: false, fence_ready: false, result: false }]);
     }
 
     #[test]
@@ -2360,12 +3238,12 @@ pub(crate) mod tests {
             put_handle(&mut p, None);
             p.write_i32(0);
             put_handle(&mut p, None);
-            put_end(&mut p, b);
+            put_end(&mut p, b); // legacy Exynos-style record omits the optional release field
         }
         put_end(&mut p, s);
         let mut got = Vec::new();
         read_results(p.rewind(), &mut |r| got.push(r));
-        let r = |stream| Returned { id: 0, stream, frame: 62, picture: true, result: true };
+        let r = |stream| Returned { id: 0, stream, frame: 62, picture: true, fence_ready: false, result: true };
         assert_eq!(got, [r(0), r(STILL_STREAM)]);
     }
 
@@ -2389,7 +3267,264 @@ pub(crate) mod tests {
             put_end(&mut p, s);
         }
         let got = read_notify(p.rewind());
-        assert_eq!(got, [Notify::Shutter { frame: 12, time: 12000 }, Notify::Error { frame: 12, code: 1 }]);
+        assert_eq!(got, [Notify::Shutter { frame: 12, time: 12000 }, Notify::Error { frame: 12, stream: 0, code: 1 }]);
+    }
+
+    #[test]
+    fn notify_keeps_stream_identity_and_does_not_manufacture_an_error_from_short_parcel() {
+        let mut p = Fake::default();
+        let cases = [(1, -1, 1), (2, 0, 4), (3, 2, 4), (4, -1, 99)];
+        p.write_i32(cases.len() as i32 + 2);
+        for (index, (frame, stream, code)) in cases.into_iter().enumerate() {
+            if index == 1 {
+                p.write_i32(1);
+                p.write_i32(0);
+                let truncated = put_begin(&mut p);
+                p.write_i32(19);
+                p.write_i32(2);
+                put_end(&mut p, truncated); // missing errorCode; next union marker is NOT an error
+            }
+            if index == 2 {
+                p.write_i32(1);
+                p.write_i32(42);
+                let unknown = put_begin(&mut p);
+                put_end(&mut p, unknown); // unknown alternative with no payload
+            }
+            p.write_i32(1);
+            p.write_i32(0);
+            let error = put_begin(&mut p);
+            p.write_i32(frame);
+            p.write_i32(stream);
+            p.write_i32(code);
+            put_end(&mut p, error);
+        }
+        assert_eq!(read_notify(p.rewind()), cases.map(|(frame, stream, code)| Notify::Error { frame, stream, code }));
+        assert_eq!(p.at, p.data.len());
+    }
+
+    #[test]
+    fn strict_notify_rejects_invalid_messages_as_a_whole() {
+        for valid in [true, false] {
+            let mut p = Fake::default();
+            p.write_i32(2);
+            p.write_i32(1);
+            p.write_i32(1);
+            let s = put_begin(&mut p);
+            p.write_i32(0);
+            p.write_i64(42);
+            p.write_i64(43);
+            put_end(&mut p, s);
+            p.write_i32(1);
+            p.write_i32(0);
+            let s = put_begin(&mut p);
+            p.write_i32(1);
+            p.write_i32(2);
+            if valid {
+                p.write_i32(4);
+            }
+            put_end(&mut p, s);
+            assert_eq!(
+                read_notify_strict(p.rewind()),
+                valid.then_some(vec![
+                    Notify::Shutter { frame: 0, time: 42 },
+                    Notify::Error { frame: 1, stream: 2, code: 4 }
+                ])
+            );
+        }
+        let mut p = Fake::default();
+        p.write_i32(1);
+        p.write_i32(1);
+        p.write_i32(1);
+        let s = put_begin(&mut p);
+        p.write_i32(0);
+        p.write_i64(-1);
+        put_end(&mut p, s);
+        assert!(read_notify_strict(p.rewind()).is_none());
+    }
+
+    /// Open an output buffer fixture but leave the release-fence field to
+    /// each test, including missing, corrupt and valid explicit handles.
+    pub(super) fn result_buffer_prefix(
+        p: &mut Fake,
+        stream: i32,
+        id: i64,
+        status: i32,
+        h: Option<&NativeHandle>,
+    ) -> i32 {
+        let start = put_begin(p);
+        p.write_i32(stream);
+        p.write_i64(id);
+        put_handle(p, h);
+        p.write_i32(status);
+        put_handle(p, None);
+        start
+    }
+
+    #[test]
+    fn strict_result_callback_keeps_fmq_order_and_rejects_cross_boundaries_atomically() {
+        fn fixture(malformed: u32) -> Fake {
+            let mut p = Fake::default();
+            p.write_i32(2);
+            for frame in 0..2 {
+                let result = put_begin(&mut p);
+                p.write_i32(frame);
+                p.write_i64(100 + frame as i64);
+                if malformed == 1 && frame == 1 {
+                    let m = put_begin(&mut p);
+                    p.write_i32(4);
+                    put_end(&mut p, m);
+                } else {
+                    put_metadata(&mut p, &[]);
+                }
+                p.write_i32(1);
+                put_stream_buffer(&mut p, frame * 2, frame as i64 + 1, None);
+                put_stream_buffer(&mut p, -1, 0, None); // no input stream
+                p.write_i32(1); // partial result index
+                p.write_i32(1);
+                let physical = put_begin(&mut p);
+                p.write_i64(20 + frame as i64);
+                p.write_string("sensor");
+                put_metadata(&mut p, &[]);
+                put_end(&mut p, physical);
+                if malformed == 2 && frame == 1 {
+                    let restore = p.position();
+                    p.set_position(physical);
+                    p.write_i32(8);
+                    p.set_position(restore);
+                }
+                put_end(&mut p, result);
+            }
+            p
+        }
+        for malformed in 0..=2 {
+            let mut p = fixture(malformed);
+            let mut order = Vec::new();
+            let mut buffers = Vec::new();
+            let ok = read_split_results(
+                p.rewind(),
+                &mut |f, id, partial, size, bytes| {
+                    assert_eq!(partial, Some(1));
+                    assert!(bytes.is_empty());
+                    order.push((f, id.map(str::to_owned), size));
+                },
+                &mut |r| buffers.push(r),
+                false,
+            );
+            assert_eq!(ok, malformed == 0);
+            if malformed == 0 {
+                assert_eq!(
+                    order,
+                    [(0, None, 100), (0, Some("sensor".into()), 20), (1, None, 101), (1, Some("sensor".into()), 21)]
+                );
+                assert_eq!(
+                    buffers.iter().map(|b| (b.frame, b.stream, b.id, b.fence_ready)).collect::<Vec<_>>(),
+                    [(0, 0, 1, true), (1, 2, 2, true)]
+                );
+            } else {
+                assert!(order.is_empty() && buffers.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn extended_stop_drains_bufferless_errors_without_exposing_extra_real_slots() {
+        // Pair this protocol bound with the actual extended request policy.
+        assert_eq!(MAX_EXTENDED_DRAIN_ROWS, split_tracker::MAX_MANAGED_PENDING * 2);
+        fn fixture(frames: i32, real: usize, malformed: i32) -> Fake {
+            let mut p = Fake::default();
+            p.write_i32(frames);
+            for frame in 0..frames {
+                let result = put_begin(&mut p);
+                p.write_i32(frame);
+                p.write_i64(0);
+                put_metadata(&mut p, &[]);
+                p.write_i32(2);
+                for lane in 0..2 {
+                    let row = (frame * 2 + lane) as usize;
+                    let is_real = row < real;
+                    let id = if is_real { 1 + (frame % 8) as i64 + lane as i64 * 8 } else { 0 };
+                    let bad_handle = NativeHandle { fds: vec![], ints: vec![1] };
+                    let status = if row == 23 && malformed == 1 { 0 } else { 1 };
+                    let output = result_buffer_prefix(
+                        &mut p,
+                        lane * 2,
+                        id,
+                        status,
+                        (row == 23 && malformed == 2).then_some(&bad_handle),
+                    );
+                    put_handle(&mut p, None);
+                    put_end(&mut p, output);
+                }
+                put_end(&mut p, result);
+            }
+            p
+        }
+        for (frames, real, malformed, drain, accepted, delivered) in [
+            (12, 0, 0, true, true, 0),   // 24 bufferless ERROR placeholders
+            (12, 16, 0, true, true, 16), // exactly 16 real returned slots, 8 placeholders
+            (12, 0, 0, false, false, 0), // active path retains old cap
+            (13, 0, 0, true, false, 0),  // over the actual pending window
+            (12, 17, 0, true, false, 0), // extra real row not a placeholder
+            (12, 0, 1, true, false, 0),  // unloaned ID with OK status
+            (12, 0, 2, true, false, 0),  // unloaned ID carrying an unexpected handle
+        ] {
+            let mut p = fixture(frames, real, malformed);
+            let mut metadata = 0;
+            let mut returned = Vec::new();
+            let ok =
+                read_split_results(p.rewind(), &mut |_, _, _, _, _| metadata += 1, &mut |r| returned.push(r), drain);
+            assert_eq!(ok, accepted, "frames={frames} real={real} malformed={malformed} drain={drain}");
+            assert_eq!(returned.len(), delivered);
+            assert_eq!(metadata, if accepted { frames } else { 0 });
+            assert!(returned.iter().all(|r| r.id != 0 && !r.picture && r.fence_ready));
+        }
+    }
+
+    #[test]
+    fn strict_result_preserves_fmq_order_and_rejects_a_readable_non_fence_fd() {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        // A real readable pipe cannot establish successful sync_file ownership.
+        // Both the explicit-empty result and the nonempty invalid fence must be
+        // dispatched with their actual validity.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&[1]).unwrap();
+        let handle = NativeHandle { fds: vec![reader.into_raw_fd()], ints: vec![] };
+        let mut p = Fake::default();
+        p.write_i32(1);
+        let result = put_begin(&mut p);
+        p.write_i32(7);
+        p.write_i64(0);
+        put_metadata(&mut p, &[42]);
+        p.write_i32(2);
+        put_stream_buffer(&mut p, 0, 1, None);
+        let output = result_buffer_prefix(&mut p, 2, 2, 0, None);
+        put_handle(&mut p, Some(&handle));
+        put_end(&mut p, output);
+        put_end(&mut p, result);
+        let events = std::cell::RefCell::new(Vec::new());
+        assert!(read_split_results(
+            p.rewind(),
+            &mut |f, id, partial, size, bytes| {
+                assert_eq!((f, id, partial, size, bytes), (7, None, None, 0, &[42][..]));
+                events.borrow_mut().push((0, true));
+            },
+            &mut |b| events.borrow_mut().push((b.id, b.picture && b.fence_ready)),
+            false,
+        ));
+        assert_eq!(events.into_inner(), [(0, true), (1, true), (2, false)]);
+    }
+
+    #[test]
+    fn strict_unused_return_cannot_commit_a_valid_prefix_of_broken_callback() {
+        let mut p = Fake::default();
+        p.write_i32(2);
+        put_stream_buffer(&mut p, 0, 1, None);
+        p.write_i32(1);
+        p.write_i32(0); // invalid extent
+        let mut seen = Vec::new();
+        assert!(!read_returned_strict(p.rewind(), &mut |r| seen.push(r)));
+        assert!(seen.is_empty());
     }
 
     #[test]
@@ -2439,6 +3574,155 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn private_buffer_requests_reject_bad_rows_and_truncated_lists_atomically() {
+        for (requests, valid) in [
+            (vec![(0, 2), (2, 1)], true),
+            (vec![(2, 1)], true),
+            (vec![], false),
+            (vec![(0, 1), (0, 2)], false),
+            (vec![(0, 0)], false),
+            (vec![(2, -1)], false),
+            (vec![(-1, 1)], false),
+            (vec![(0, 1), (2, 1), (3, 1)], false),
+        ] {
+            let mut p = Fake::default();
+            p.write_i32(requests.len() as i32);
+            for &(stream, wanted) in &requests {
+                let s = put_begin(&mut p);
+                p.write_i32(stream);
+                p.write_i32(wanted);
+                put_end(&mut p, s);
+            }
+            assert_eq!(read_buffer_requests_strict(p.rewind()), valid.then_some(requests));
+        }
+        let mut short = Fake::default();
+        short.write_i32(2);
+        let s = put_begin(&mut short);
+        short.write_i32(0);
+        put_end(&mut short, s);
+        let s = put_begin(&mut short);
+        short.write_i32(2);
+        short.write_i32(1);
+        put_end(&mut short, s);
+        assert!(read_buffer_requests_strict(short.rewind()).is_none());
+        let mut truncated = Fake::default();
+        truncated.write_i32(1);
+        let s = put_begin(&mut truncated);
+        truncated.write_i32(0);
+        truncated.write_i32(1);
+        put_end(&mut truncated, s);
+        truncated.data.pop();
+        assert!(read_buffer_requests_strict(truncated.rewind()).is_none());
+    }
+
+    #[test]
+    fn private_managed_reply_reports_global_status_and_per_lane_limits_truthfully() {
+        let limits = [(0, 4, 1), (2, 48, 0)];
+        let native = NativeHandle { fds: vec![9], ints: vec![] };
+        let initial = [
+            BufferState { held: true, sent: true, stream: 0 },
+            BufferState { held: false, sent: false, stream: 0 },
+            BufferState { held: false, sent: true, stream: 2 },
+        ];
+        // Root test helper reads each StreamBufferRet's union tag and either buffer count or error code.
+        let parse = |p: &mut Fake| {
+            p.rewind();
+            let status = p.read_i32().unwrap();
+            let rows = p.read_i32().unwrap();
+            let mut summary = Vec::new();
+            for _ in 0..rows {
+                let e = get_begin(p).unwrap();
+                let id = p.read_i32().unwrap();
+                assert_eq!(p.read_i32(), Some(1));
+                let tag = p.read_i32().unwrap();
+                let n = p.read_i32().unwrap();
+                summary.push((id, tag, n));
+                assert!(p.set_position(e));
+            }
+            (status, summary)
+        };
+        for (requests, running, status, rows) in [
+            (vec![(0, 1), (2, 1)], true, 0, vec![(0, 1, 1), (2, 1, 1)]),
+            (vec![(0, 4), (2, 1)], true, 1, vec![(0, 0, 2), (2, 1, 1)]),
+            (vec![(0, 4), (2, 2)], true, 4, vec![(0, 0, 2), (2, 0, 1)]),
+            (vec![(2, 49)], true, 4, vec![(2, 0, 2)]),
+            (vec![(0, 2)], true, 4, vec![(0, 0, 1)]), // local cap, not negotiated max
+            (vec![(0, 1)], false, 2, vec![]),
+            (vec![(0, 1), (0, 1)], true, 3, vec![]),
+            (vec![(0, 1), (1, 1)], true, 3, vec![]),
+            (vec![(0, 0)], true, 3, vec![]),
+        ] {
+            let mut b = initial;
+            let mut p = Fake::default();
+            assert_eq!(
+                write_buffer_replies_private(&mut p, &requests, running, &limits, &mut b, |_| Some(&native)),
+                status
+            );
+            for (i, slot) in b.iter().enumerate() {
+                let loaned = rows.iter().any(|&(id, tag, _)| id == slot.stream && tag == 1);
+                assert_eq!(slot.held, initial[i].held || loaned);
+            }
+            assert_eq!(parse(&mut p), (status, rows));
+        }
+        let mut b = initial;
+        let mut p = Fake::default();
+        assert_eq!(write_buffer_replies_private(&mut p, &[(0, 1)], true, &limits, &mut b, |_| None), 4);
+        assert_eq!(parse(&mut p), (4, vec![(0, 0, 4)]));
+        assert_eq!(b, initial);
+    }
+
+    #[test]
+    fn highres_mapping_matches_exact_calibrated_four_members() {
+        use crate::proto::Role;
+        let valid = vec![
+            ("5".into(), Role::Wide),
+            ("2".into(), Role::Ultrawide),
+            ("7".into(), Role::Tele5),
+            ("6".into(), Role::Tele3),
+        ];
+        assert!(highres_rear_members(&valid));
+        let mut wrong = valid.clone();
+        wrong[1].0 = "3".into();
+        assert!(!highres_rear_members(&wrong));
+        let mut swapped = valid.clone();
+        swapped[2].1 = Role::Tele3;
+        swapped[3].1 = Role::Tele5;
+        assert!(!highres_rear_members(&swapped));
+        assert!(!highres_rear_members(&valid[..3]));
+    }
+
+    #[test]
+    fn highres_shutter_allows_only_the_matching_preview_error_and_one_pending_still() {
+        let mut h = HighresShutter::default();
+        assert!(h.arm(14));
+        assert!(!h.arm(15));
+        assert!(!h.notify(13, 0, 4));
+        assert!(!h.notify(14, STILL_STREAM, 4));
+        assert!(!h.notify(14, 0, 3));
+        assert!(h.notify(14, 0, 4));
+        assert!(!h.notify(14, 0, 4));
+        assert!(!h.result(14, 0, true));
+        assert!(h.result(14, 0, false));
+        assert!(!h.result(14, 0, false));
+        assert!(h.preview_verified(14));
+        assert!(!h.result(14, STILL_STREAM, false));
+        assert!(h.result(14, STILL_STREAM, true));
+        assert!(!h.arm(15));
+        h.delivered = true;
+        assert!(h.arm(15));
+        assert!(h.result(15, 0, false));
+        assert!(!h.preview_verified(15));
+        assert!(h.notify(15, 0, 4));
+        assert!(h.preview_verified(15));
+        assert!(!h.result(14, 0, false));
+        let mut normal = HighresShutter::default();
+        assert!(normal.arm(16));
+        assert!(normal.result(16, 0, true));
+        assert!(normal.preview_verified(16));
+        assert!(!normal.notify(16, 0, 4));
+    }
+
+    #[test]
     fn the_hal_stream() {
         let hal_stream = |with_manager: bool| {
             let mut p = Fake::default();
@@ -2461,7 +3745,14 @@ pub(crate) mod tests {
         };
         assert_eq!(
             hal_stream(false),
-            HalStream { format: 0x23, producer: 0x100, consumer: 3, max_buffers: 6, hal_buffers: false }
+            HalStream {
+                member_confirmed: false,
+                format: 0x23,
+                producer: 0x100,
+                consumer: 3,
+                max_buffers: 6,
+                hal_buffers: false
+            }
         );
         assert!(hal_stream(true).hal_buffers);
         assert_eq!(resolve_alloc_format(0), FORMAT_YCBCR_420_888 as u32);
@@ -2565,6 +3856,88 @@ pub(crate) mod tests {
         assert_eq!(get_metadata(&mut p), Some(Vec::new()));
         assert_eq!((p.read_i32(), p.read_bool(), p.read_i64()), (Some(0), Some(false), Some(0)));
         assert_eq!(p.position(), config_end);
+    }
+
+    pub(super) fn assert_output_stream(
+        p: &mut Fake,
+        (id, w, h, format): (i32, i32, i32, i32),
+        usage: i64,
+        member: &str,
+        use_case: i64,
+    ) {
+        let end = get_begin(p).unwrap();
+        assert_eq!(
+            [p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32()],
+            [Some(id), Some(0), Some(w), Some(h), Some(format)]
+        );
+        assert_eq!(p.read_i64(), Some(usage));
+        assert_eq!((p.read_i32(), p.read_i32()), (Some(DATASPACE_JFIF), Some(0)));
+        assert_eq!(p.read_nullable_string(), Some(Some(member.to_owned())));
+        assert_eq!([p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32()], [Some(0), Some(-1), Some(1), Some(0)]);
+        assert_eq!((p.read_i64(), p.read_i64(), p.read_i32()), (Some(1), Some(use_case), Some(-1)));
+        assert_eq!(p.position(), end);
+    }
+
+    #[test]
+    fn uhd60_serializes_only_verified_standard_fps_and_video_usecase_on_bound_yuv_stream() {
+        use crate::meta::tests::Builder;
+        use crate::meta::{find, CAM_TAG_AE_TARGET_FPS_RANGE, STREAM_USE_CASE_VIDEO_RECORD};
+        let template = Builder::new()
+            .bytes(TAG_CONTROL_CAPTURE_INTENT, &[3])
+            .i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[60, 60])
+            .finish();
+        let session = uhd60_session_params(&template).unwrap();
+        assert!(find(&session, TAG_CONTROL_CAPTURE_INTENT).is_err());
+        assert_eq!(&session[40..48], &template[40..48]);
+        let fps = find(&session, CAM_TAG_AE_TARGET_FPS_RANGE).unwrap();
+        assert_eq!((fps.i32_at(0), fps.i32_at(1)), (60, 60));
+        assert!(uhd60_session_params(&Builder::new().i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[30, 60]).finish()).is_none());
+        assert!(uhd60_session_params(&Builder::new().bytes(TAG_CONTROL_CAPTURE_INTENT, &[3]).finish()).is_none());
+        let mut p = Fake::default();
+        let spec = StreamConfigSpec {
+            width: 3840,
+            height: 2160,
+            physical_camera_id: "6",
+            dataspace: DATASPACE_JFIF,
+            session_params: &session,
+            stream_config_counter: 1,
+            still: None,
+        };
+        write_configuration_with_use_case(&mut p, &spec, FORMAT_YCBCR_420_888, STREAM_USE_CASE_VIDEO_RECORD);
+        p.rewind();
+        let end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i32(), Some(1));
+        assert_output_stream(
+            &mut p,
+            (0, 3840, 2160, FORMAT_YCBCR_420_888),
+            USAGE_CPU_READ_OFTEN,
+            "6",
+            STREAM_USE_CASE_VIDEO_RECORD,
+        );
+        assert_eq!(p.read_i32(), Some(0)); // NORMAL session, not constrained high speed
+        assert_eq!(get_metadata(&mut p).unwrap(), session);
+        assert_eq!((p.read_i32(), p.read_bool(), p.read_i64()), (Some(1), Some(false), Some(0)));
+        assert_eq!(p.position(), end);
+    }
+
+    #[test]
+    fn uhd60_config_plan_never_guesses_usecase_or_removes_advertised_fps_key() {
+        use crate::meta::{STREAM_USE_CASE_DEFAULT, STREAM_USE_CASE_VIDEO_RECORD};
+        let v3 = configure_uhd60_stream_plan(3, true, true, true);
+        assert_eq!(v3[0].use_case, STREAM_USE_CASE_VIDEO_RECORD);
+        assert!(v3[0].use_v2);
+        assert_eq!(v3.len(), 8);
+        assert!(v3.iter().all(|a| a.use_session_params));
+        assert!(v3[4..].iter().all(|a| a.use_case == STREAM_USE_CASE_DEFAULT));
+        let v3_nonconfig = configure_uhd60_stream_plan(3, false, true, false);
+        assert_eq!(v3_nonconfig.len(), 2);
+        assert!(v3_nonconfig
+            .iter()
+            .all(|a| !a.use_v2 && a.use_session_params && a.use_case == STREAM_USE_CASE_DEFAULT));
+        let no_hints = configure_uhd60_stream_plan(1, false, false, false);
+        assert_eq!(no_hints.len(), 2);
+        assert!(no_hints.iter().all(|a| !a.use_session_params && a.use_case == STREAM_USE_CASE_DEFAULT));
+        assert!(configure_stream_plan(3, true, true).iter().all(|a| a.use_case == STREAM_USE_CASE_DEFAULT));
     }
 
     #[test]
@@ -2720,6 +4093,7 @@ pub(crate) mod tests {
         assert_eq!(
             parsed,
             HalStream {
+                member_confirmed: false,
                 format: FORMAT_YCBCR_420_888,
                 producer: USAGE_CAMERA_OUTPUT as i64,
                 consumer: USAGE_CPU_READ_OFTEN,
@@ -2732,20 +4106,41 @@ pub(crate) mod tests {
     #[test]
     fn configure_stream_plan_prefers_v2_on_aidl_v3_session_configurable() {
         let v3 = configure_stream_plan(3, true, true);
-        assert_eq!(v3[0], ConfigureAttempt { use_v2: true, dataspace: DATASPACE_UNKNOWN, use_session_params: true });
+        assert_eq!(
+            v3[0],
+            ConfigureAttempt {
+                use_v2: true,
+                dataspace: DATASPACE_UNKNOWN,
+                use_session_params: true,
+                use_case: crate::meta::STREAM_USE_CASE_DEFAULT
+            }
+        );
         assert!(v3.iter().any(|a| !a.use_v2 && a.dataspace == DATASPACE_JFIF && !a.use_session_params));
 
         // AIDL v2 (S24 Ultra: session v2, session_cfg=0) MUST try proven (DATASPACE_JFIF, empty sessionParams) first.
         let v2 = configure_stream_plan(2, false, true);
         assert!(v2.iter().all(|a| !a.use_v2));
-        assert_eq!(v2[0], ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false });
+        assert_eq!(
+            v2[0],
+            ConfigureAttempt {
+                use_v2: false,
+                dataspace: DATASPACE_JFIF,
+                use_session_params: false,
+                use_case: crate::meta::STREAM_USE_CASE_DEFAULT
+            }
+        );
         assert!(v2.iter().any(|a| !a.use_v2 && a.dataspace == DATASPACE_UNKNOWN && a.use_session_params));
 
         let no_params = configure_stream_plan(3, false, false);
         assert!(no_params.iter().all(|a| !a.use_v2 && !a.use_session_params));
         assert_eq!(
             no_params[0],
-            ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false }
+            ConfigureAttempt {
+                use_v2: false,
+                dataspace: DATASPACE_JFIF,
+                use_session_params: false,
+                use_case: crate::meta::STREAM_USE_CASE_DEFAULT
+            }
         );
 
         assert!(configure_attempt_retryable(CallFailure::Transaction(-libc::EBADMSG), true));
@@ -3158,6 +4553,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn active_physical_trace_only_accepts_single_logical_id_and_newer_changes() {
+        use crate::meta::tests::Builder;
+        let tag = TAG_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID;
+        let make = |data: &[u8]| Builder::new().bytes(tag, data).finish();
+        let mut trace = ActivePhysicalTrace::new();
+        let a = make(b"camera.6\0");
+        let b = make(b"7\0");
+        assert!(trace.observe(4, Some("7"), &b).is_none());
+        assert!(trace.observe(4, None, &Builder::new().finish()).is_none());
+        assert_eq!(trace.observe(4, None, &a), Some("camera.6"));
+        assert!(trace.observe(5, None, &a).is_none());
+        assert!(trace.observe(3, None, &b).is_none());
+        assert!(trace.observe(5, None, &b).is_none());
+        for bad in [b"".as_slice(), b"\0", b"7", b"7\0x", b"a\0b\0", b"\xff\0", &[b'A'; 129]] {
+            assert!(trace.observe(6, None, &make(bad)).is_none());
+        }
+        assert!(trace.observe(6, None, &Builder::new().i32s(tag, &[7]).finish()).is_none());
+        assert_eq!(trace.observe(6, None, &b), Some("7"));
+        // A misbehaving HAL alternating IDs cannot flood logs. New sessions get a fresh budget.
+        for frame in 7..13 {
+            assert!(trace.observe(frame, None, if frame % 2 == 1 { &a } else { &b }).is_some());
+        }
+        assert!(trace.observe(13, None, &a).is_none());
+        assert_eq!(ActivePhysicalTrace::new().observe(0, None, &a), Some("camera.6"));
+    }
+
+    #[test]
     fn result_ae_tracks_continuous_inline_metadata() {
         use crate::meta::tests::Builder;
         let meta = Builder::new().i32s(TAG_SENSOR_SENSITIVITY, &[400]).finish();
@@ -3191,7 +4613,7 @@ pub(crate) mod tests {
         assert_eq!(ae.exposure_ns, 12_500_000);
         assert_eq!(ae.iso, 400);
         assert!((ae.zoom_ratio - 2.0).abs() < 1e-6);
-        assert_eq!(got, [Returned { id: 1, stream: 0, frame: 35, picture: true, result: true }]);
+        assert_eq!(got, [Returned { id: 1, stream: 0, frame: 35, picture: true, fence_ready: false, result: true }]);
     }
 
     #[test]
@@ -3618,6 +5040,32 @@ pub(crate) mod tests {
         assert_eq!(ControlCaps::default().focus_settings(&controls), (Some(0), Some(2.25)));
         controls.apply(CameraControl::AfMode(4));
         assert_eq!(controls.manual_focus, None);
+    }
+
+    #[test]
+    fn logical_reset_keeps_current_global_zoom_in_one_settings_packet() {
+        use crate::meta::tests::Builder;
+        use crate::msg::{CameraControl, ControlState};
+        let base = Builder::new()
+            .f32s(TAG_CONTROL_ZOOM_RATIO, &[0.6])
+            .i32s(TAG_SCALER_CROP_REGION, &[8, 12, 4000, 3000])
+            .finish();
+        let caps =
+            ControlCaps { active_array: [8, 12, 4000, 3000], zoom_range: Some((0.6, 20.0)), ..ControlCaps::empty() };
+        for current in [0.6, 1., 2., 3., 5., 3.7] {
+            let controls =
+                ControlState { zoom_ratio: Some(current), iso: Some(640), af_trigger: 1, ..ControlState::default() };
+            let mut state = controls;
+            caps.apply_control_for_lane(&mut state, CameraControl::Reset, true);
+            assert_eq!(state, ControlState { zoom_ratio: Some(current), ..ControlState::default() });
+            let patched = build_control_settings_with_caps(&base, &state, 0, &caps, true).unwrap();
+            assert!(probe::logical_zoom_exact(&patched, current, caps.active_array));
+            let mut legacy = controls;
+            caps.apply_control_for_lane(&mut legacy, CameraControl::Reset, false);
+            assert_eq!(legacy, ControlState::default());
+            let patched = build_control_settings_with_caps(&base, &legacy, 0, &caps, true).unwrap();
+            assert!(probe::logical_zoom_exact(&patched, 0.6, caps.active_array));
+        }
     }
 
     #[test]

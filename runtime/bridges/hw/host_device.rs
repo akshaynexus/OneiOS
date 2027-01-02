@@ -702,18 +702,20 @@ static TABLE: [HostDevice; 27] = [
     // not a default here: session-mode=takeover turns it on (xnuhost's config), session-mode=hosted keeps it off on every
     // phone. The native-touchscreen priority (xnuhost's input::accept_touch) and the cpu-hw-trip-* exclusion (thermal)
     // already apply on every phone.
+    // pen=auto [F]: SM-S948B has sec_e-pen with hover, pressure and a side button (docs/s26.md).
+    // The reader only starts if its live evdev probe finds a stylus; pen=off remains an override.
     // haptics defaults to the AIDL vibrator HAL (`hw-backend-haptics=treble`): on the S26 Ultra's 6.12 kernel
     // sec_vibrator_inputff rejects EVIOCSFF FF_PERIODIC/FF_SINE with EINVAL (SM-S948B event6, 2026-12-16), while
     // the HAL v3 (capabilities 0x3c) plays the continuous vibration path cleanly (verified with bridgectl).
-    // hz=60 and clocks-top=oneui [F YMGPwcca/OneiOS integration/sm8850-upstream, deploy/sm8850-upstream/README.md,
+    // Earlier hz=60 and clocks-top=oneui [F YMGPwcca/OneiOS integration/sm8850-upstream, deploy/sm8850-upstream/README.md,
     // SM-S948B S948BXXS4BZIG, 2026-12-07; not booted with this row]: the fork's physical sessions of upstream's runtime
     // run the guest at hz=60 (its session.conf) with One UI's CPU ceilings kept through the takeover (2ced4b8a).
     // Session 27060: guest ready, two 1440x3120 scanouts, and its thermal guard still returned at a 91.1 C CPU zone
     // (cpu-1-1-1) with the stock ceilings; at 80% of them the guest ran 155.4 s to a normal in-place return (13584);
     // Metal ran in 22370 (26.6-31.2 guest frames/s at 1440x3120 @3x). The hardware tops (clocks-top=hardware: the
-    // switch lifts One UI's caps) would run this phone hotter than any session it has had. hz=120 or
-    // clocks-top=hardware in xnuhost.conf take them back. The fork's 80% ceiling has no key here (clocks-top=oneui
-    // keeps One UI's, never under 60% of the top).
+    // switch lifts One UI's caps) would run this phone hotter than any session it has had. Default guest hz=120;
+    // hz=60 remains an explicit opt-out. clocks-top=hardware restores the hardware tops. The fork's 80% ceiling
+    // has no key here (clocks-top=oneui keeps One UI's, never under 60% of the top).
     // ONEIOS_CAMERA_RAW=0: this profile's RAW16 stills are only an internal input (the Apple profile disables ProRAW);
     // the Dec 17 S26 Ultra capture log shows guest RAW16 render completion about 2.5 s and 1.7 s after HAL submission.
     // Select processed YUV by default; the host environment can explicitly opt back into RAW with ONEIOS_CAMERA_RAW=1.
@@ -725,6 +727,7 @@ static TABLE: [HostDevice; 27] = [
         socs: &["SM8850"],
         platforms: &["canoe"],
         config: &[
+            "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
@@ -737,11 +740,13 @@ static TABLE: [HostDevice; 27] = [
             "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "hz=60",
+            "hz=120",
             "clocks-top=oneui",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "hw-backend-haptics=treble",
             "touch-rim-mm=5",
+            "wifi-cell-if-no-wifi=1",
+            "cell-iradio=1",
         ],
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",

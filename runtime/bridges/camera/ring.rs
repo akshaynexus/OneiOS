@@ -32,8 +32,20 @@ const OFF_STILL_SLOTS: usize = 20;
 const OFF_LATEST: usize = 24;
 const OFF_STILL_LATEST: usize = 32;
 const OFF_STILL_SLOT_BYTES: usize = 40;
-// A place's first page: lock (u32, atomic), reserved (u32), the frame's header.
+// The old companion extension occupied header+44 and slot+4. Leave both alone.
+const OFF_ZOOM_MARKER: usize = 48;
+const ZOOM_MARKER: u32 = u32::from_ne_bytes(*b"LZV1");
+// A place's first page: lock, reserved, unchanged OcFrame, optional exact result zoom.
 const OFF_FRAME: usize = 8;
+const OFF_ZOOM: usize = OFF_FRAME + size_of::<OcFrame>();
+
+fn validated_zoom(milli: u32) -> u32 {
+    if (600..=5000).contains(&milli) {
+        milli
+    } else {
+        0
+    }
+}
 
 /// Why a read gave no frame (`cam_ring_read`'s -EAGAIN, -EMSGSIZE, -EIO).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +72,10 @@ fn slot_span(slot_bytes: u32) -> usize {
     CAM_RING_PAGE + (slot_bytes as usize).div_ceil(CAM_RING_PAGE) * CAM_RING_PAGE
 }
 
-fn ring_size_split(slots: u32, slot_bytes: u32, still_slots: u32, still_slot_bytes: u32) -> usize {
-    CAM_RING_PAGE + slots as usize * slot_span(slot_bytes) + still_slots as usize * slot_span(still_slot_bytes)
+fn ring_size_split(slots: u32, slot_bytes: u32, still_slots: u32, still_slot_bytes: u32) -> Option<usize> {
+    CAM_RING_PAGE
+        .checked_add((slots as usize).checked_mul(slot_span(slot_bytes))?)
+        .and_then(|n| n.checked_add((still_slots as usize).checked_mul(slot_span(still_slot_bytes))?))
 }
 
 /// A shared mapping of the ring's memfd, unmapped on drop.
@@ -74,6 +88,7 @@ struct Mapping {
     slot_bytes: u32,
     still_slots: u32,
     still_slot_bytes: u32,
+    zoom: bool,
 }
 
 // SAFETY: the mapping is plain shared memory; every access that may race goes through atomics (the locks and
@@ -139,6 +154,10 @@ impl Mapping {
         self.u32_at(self.slot_offset(slot))
     }
 
+    fn zoom_word(&self, slot: u32) -> &AtomicU32 {
+        self.u32_at(self.slot_offset(slot) + OFF_ZOOM)
+    }
+
     fn data_ptr(&self, slot: u32) -> *mut u8 {
         // SAFETY: the place's picture area is inside the mapping (checked at create/attach).
         unsafe { self.at.as_ptr().add(self.slot_offset(slot) + CAM_RING_PAGE) }
@@ -162,6 +181,9 @@ pub struct RingWriter {
     map: Mapping,
     /// the place to fill next
     next: u32,
+    /// A failed direct write partially overwrote this slot. Leave its seqlock odd until
+    /// the same physical slot is successfully replaced (no sequence/slot gap).
+    aborted_preview: Option<u32>,
     /// the still lane's place to fill next (0..still_slots)
     next_still: u32,
 }
@@ -194,14 +216,15 @@ impl RingWriter {
         {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let size = ring_size_split(slots, slot_bytes, still_slots, still_slot_bytes);
+        let size = ring_size_split(slots, slot_bytes, still_slots, still_slot_bytes)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         let fd = xh_core::fd::memfd(c"oneios-camera", libc::MFD_CLOEXEC)?;
         // SAFETY: our descriptor; the size is a plain number.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let at = Mapping::map(fd.as_fd(), size, true)?;
-        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes };
+        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes, zoom: true };
         // SAFETY: the header page is ours to write before anyone else has the descriptor.
         unsafe { std::ptr::copy_nonoverlapping(CAM_RING_MAGIC.as_ptr(), map.at.as_ptr(), 8) };
         map.u32_at(OFF_VERSION).store(CAM_RING_VERSION, Ordering::Relaxed);
@@ -209,7 +232,8 @@ impl RingWriter {
         map.u32_at(OFF_SLOT_BYTES).store(slot_bytes, Ordering::Relaxed);
         map.u32_at(OFF_STILL_SLOTS).store(still_slots, Ordering::Relaxed);
         map.u32_at(OFF_STILL_SLOT_BYTES).store(still_slot_bytes, Ordering::Relaxed);
-        Ok(RingWriter { map, next: 0, next_still: 0 })
+        map.u32_at(OFF_ZOOM_MARKER).store(ZOOM_MARKER, Ordering::Relaxed);
+        Ok(RingWriter { map, next: 0, aborted_preview: None, next_still: 0 })
     }
 
     /// The ring's descriptor (passed to xnuhost, or duplicated for a reader of one's own).
@@ -237,9 +261,32 @@ impl RingWriter {
     pub fn begin(&mut self) -> u32 {
         let at = self.next;
         self.next = (at + 1) % self.map.slots;
-        self.map.lock(at).fetch_add(1, Ordering::Acquire); // odd: being written
+        if self.aborted_preview.take() == Some(at) {
+            // An aborted write already holds this slot odd. The partially overwritten
+            // previous pixels must remain invisible until commit supplies a fresh header.
+            debug_assert_eq!(self.map.lock(at).load(Ordering::Relaxed) & 1, 1);
+        } else {
+            self.map.lock(at).fetch_add(1, Ordering::Acquire); // odd: being written
+        }
         fence(Ordering::Release); // the lock before any byte of the picture
         at
+    }
+
+    /// Reserve the next preview for a fallible producer (e.g. synchronous GL readback).
+    /// The guard never publishes or advances the logical sequence on failure/panic.
+    pub(crate) fn reserve_preview(&mut self) -> PreviewReservation<'_> {
+        let slot = self.begin();
+        PreviewReservation { ring: self, slot, committed: false }
+    }
+
+    fn abort_preview(&mut self, slot: u32) {
+        debug_assert_eq!(self.next, (slot + 1) % self.map.slots);
+        debug_assert_eq!(self.map.lock(slot).load(Ordering::Relaxed) & 1, 1);
+        // Keep the old/partial picture inaccessible even to an ordered reader of
+        // the previous sequence. Next time overwrite this same slot, preserving
+        // the mapping of sequential frame numbers to physical ring slots.
+        self.next = slot;
+        self.aborted_preview = Some(slot);
     }
 
     /// Starts writing the next place in the still lane (`None` when `still_slots == 0`).
@@ -264,7 +311,12 @@ impl RingWriter {
 
     /// Publishes place `slot` with `frame` as its header (`cam_ring_commit`).
     pub fn commit(&mut self, slot: u32, frame: &OcFrame) {
+        self.commit_with_zoom(slot, frame, 0)
+    }
+
+    pub fn commit_with_zoom(&mut self, slot: u32, frame: &OcFrame, zoom_milli: u32) {
         assert!(slot < self.map.slots);
+        self.map.zoom_word(slot).store(validated_zoom(zoom_milli), Ordering::Relaxed);
         // SAFETY: the place's header inside our writable mapping; volatile, since a reader may look at it meanwhile.
         unsafe { std::ptr::write_volatile(self.map.frame_ptr(slot), *frame) };
         self.map.lock(slot).fetch_add(1, Ordering::Release); // even: whole
@@ -273,11 +325,40 @@ impl RingWriter {
 
     /// Publishes still-lane place `slot` with `frame` as its header.
     pub fn commit_still(&mut self, slot: u32, frame: &OcFrame) {
+        self.commit_still_with_zoom(slot, frame, 0)
+    }
+
+    pub fn commit_still_with_zoom(&mut self, slot: u32, frame: &OcFrame, zoom_milli: u32) {
         assert!(slot >= self.map.slots && slot < self.map.places());
+        self.map.zoom_word(slot).store(validated_zoom(zoom_milli), Ordering::Relaxed);
         // SAFETY: the place's header inside our writable mapping; volatile, since a reader may look at it meanwhile.
         unsafe { std::ptr::write_volatile(self.map.frame_ptr(slot), *frame) };
         self.map.lock(slot).fetch_add(1, Ordering::Release); // even: whole
         self.map.still_latest().store(frame.sequence << 8 | u64::from(slot), Ordering::SeqCst);
+    }
+}
+
+/// Holds the sole writer borrow until successful commit or abort. No reference to
+/// the writable pixels can survive the end of the reservation.
+pub(crate) struct PreviewReservation<'a> {
+    ring: &'a mut RingWriter,
+    slot: u32,
+    committed: bool,
+}
+impl PreviewReservation<'_> {
+    pub(crate) fn pixels(&mut self) -> &mut [u8] {
+        self.ring.picture(self.slot)
+    }
+    pub(crate) fn commit(mut self, frame: &OcFrame, zoom_milli: u32) {
+        self.ring.commit_with_zoom(self.slot, frame, zoom_milli);
+        self.committed = true;
+    }
+}
+impl Drop for PreviewReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.ring.abort_preview(self.slot);
+        }
     }
 }
 
@@ -299,12 +380,12 @@ impl RingReader {
         if st.st_size < (2 * CAM_RING_PAGE) as libc::off_t {
             return Err(einval());
         }
-        let size = st.st_size as usize;
+        let Ok(size) = usize::try_from(st.st_size) else { return Err(einval()) };
         // Read-only: the reader never writes, and a wrong helper cannot be handed a way into xnuhost.
         let at = Mapping::map(fd.as_fd(), size, false)?;
-        let mut header = [0u8; 44];
+        let mut header = [0u8; OFF_ZOOM_MARKER + 4];
         // SAFETY: the first page is mapped (size >= 2 pages).
-        unsafe { std::ptr::copy_nonoverlapping(at.as_ptr(), header.as_mut_ptr(), 44) };
+        unsafe { std::ptr::copy_nonoverlapping(at.as_ptr(), header.as_mut_ptr(), header.len()) };
         let word = |o: usize| ne::u32(&header, o);
         let (version, slots, slot_bytes, still_slots, raw_still_bytes) = (
             word(OFF_VERSION),
@@ -314,7 +395,16 @@ impl RingReader {
             word(OFF_STILL_SLOT_BYTES),
         );
         let still_slot_bytes = if raw_still_bytes == 0 { slot_bytes } else { raw_still_bytes };
-        let map = Mapping { at, size, fd, slots, slot_bytes, still_slots, still_slot_bytes };
+        let map = Mapping {
+            at,
+            size,
+            fd,
+            slots,
+            slot_bytes,
+            still_slots,
+            still_slot_bytes,
+            zoom: word(OFF_ZOOM_MARKER) == ZOOM_MARKER,
+        };
         if &header[..8] != CAM_RING_MAGIC
             || version != CAM_RING_VERSION
             || !(2..=255).contains(&slots)
@@ -324,11 +414,16 @@ impl RingReader {
             || slot_bytes > 1 << 28
             || still_slot_bytes == 0
             || still_slot_bytes > 1 << 28
-            || ring_size_split(slots, slot_bytes, still_slots, still_slot_bytes) > size
+            || !matches!(ring_size_split(slots, slot_bytes, still_slots, still_slot_bytes), Some(expected) if expected <= size)
         {
             return Err(einval()); // `map` unmaps on the way out
         }
         Ok(RingReader { map })
+    }
+
+    /// Whether this helper's ring understands the optional frame-applied zoom field.
+    pub fn has_applied_zoom_support(&self) -> bool {
+        self.map.zoom
     }
 
     pub fn slots(&self) -> u32 {
@@ -360,15 +455,6 @@ impl RingReader {
     /// True when the ring holds a frame newer than `last`.
     pub fn has_new(&self, last: u64) -> bool {
         let latest = self.map.latest().load(Ordering::SeqCst);
-        latest != 0 && (latest >> 8) != last
-    }
-
-    /// True when the still lane holds a frame newer than `last`.
-    pub fn has_new_still(&self, last: u64) -> bool {
-        if self.map.still_slots == 0 {
-            return false;
-        }
-        let latest = self.map.still_latest().load(Ordering::SeqCst);
         latest != 0 && (latest >> 8) != last
     }
 
@@ -440,12 +526,12 @@ impl RingReader {
     fn read_lane_for_role(
         &self,
         head: &AtomicU64,
-        slot_range: std::ops::Range<u32>,
+        lane: (std::ops::Range<u32>, bool),
         last: &mut u64,
         expected_role: Option<u32>,
         frame: &mut OcFrame,
         dst: &mut [u8],
-    ) -> Result<(), ReadError> {
+    ) -> Result<u32, ReadError> {
         for _ in 0..4 {
             let latest = head.load(Ordering::SeqCst);
             let sequence = latest >> 8;
@@ -453,9 +539,23 @@ impl RingReader {
             if latest == 0 || sequence == *last {
                 return Err(ReadError::Again);
             }
-            if !slot_range.contains(&slot) {
+            let (range, in_order) = &lane;
+            if !range.contains(&slot) {
                 return Err(ReadError::Corrupt);
             }
+            // The writer advances one slot per published preview sequence. Pick the
+            // oldest retained unread one for recording. A slow consumer may still
+            // overrun these slots; never block the provider or fabricate samples.
+            let (sequence, slot) = if *in_order {
+                if sequence < *last {
+                    return Err(ReadError::Again);
+                }
+                let capacity = range.end - range.start;
+                let behind = (sequence - *last - 1).min(u64::from(capacity - 1)) as u32;
+                (sequence - u64::from(behind), range.start + (slot - range.start + capacity - behind) % capacity)
+            } else {
+                (sequence, slot)
+            };
             let lock = self.map.lock(slot);
             let before = lock.load(Ordering::Acquire);
             if before & 1 != 0 {
@@ -463,6 +563,7 @@ impl RingReader {
             }
             // SAFETY: the place's header inside the mapping; a racing write is caught by the lock check after.
             let header = unsafe { std::ptr::read_volatile(self.map.frame_ptr(slot)) };
+            let zoom = if self.map.zoom { validated_zoom(self.map.zoom_word(slot).load(Ordering::Relaxed)) } else { 0 };
             let whole = |lock: &AtomicU32| {
                 fence(Ordering::Acquire); // every byte read before the lock is looked at again
                 lock.load(Ordering::Relaxed) == before
@@ -472,6 +573,11 @@ impl RingReader {
                     continue;
                 }
                 return Err(ReadError::Corrupt);
+            }
+            // Publication may have advanced between observing the head and
+            // locking the slot. Never return a newer or older frame under this index.
+            if header.sequence != sequence {
+                continue;
             }
             if let Some(role) = expected_role {
                 if header.role != role {
@@ -512,7 +618,7 @@ impl RingReader {
             }
             *frame = header;
             *last = header.sequence;
-            return Ok(());
+            return Ok(zoom);
         }
         Err(ReadError::Again)
     }
@@ -526,7 +632,39 @@ impl RingReader {
         frame: &mut OcFrame,
         dst: &mut [u8],
     ) -> Result<(), ReadError> {
-        self.read_lane_for_role(self.map.latest(), 0..self.map.slots, last, expected_role, frame, dst)
+        self.read_for_role_with_zoom(last, expected_role, frame, dst).map(|_| ())
+    }
+
+    pub(crate) fn read_for_role_with_zoom(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<u32, ReadError> {
+        self.read_lane_for_role(self.map.latest(), (0..self.map.slots, false), last, expected_role, frame, dst)
+    }
+
+    /// Oldest retained unread preview-lane sample (for a fixed video stream or cadence probe).
+    /// Unlike `read_for_role`, does not deliberately drop available frames.
+    pub(crate) fn read_next_for_role(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<(), ReadError> {
+        self.read_next_for_role_with_zoom(last, expected_role, frame, dst).map(|_| ())
+    }
+
+    pub(crate) fn read_next_for_role_with_zoom(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<u32, ReadError> {
+        self.read_lane_for_role(self.map.latest(), (0..self.map.slots, true), last, expected_role, frame, dst)
     }
 
     /// Like [`RingReader::read_still`], filtering by `expected_role`.
@@ -537,12 +675,22 @@ impl RingReader {
         frame: &mut OcFrame,
         dst: &mut [u8],
     ) -> Result<(), ReadError> {
+        self.read_still_for_role_with_zoom(last, expected_role, frame, dst).map(|_| ())
+    }
+
+    pub(crate) fn read_still_for_role_with_zoom(
+        &self,
+        last: &mut u64,
+        expected_role: Option<u32>,
+        frame: &mut OcFrame,
+        dst: &mut [u8],
+    ) -> Result<u32, ReadError> {
         if self.map.still_slots == 0 {
             return Err(ReadError::Again);
         }
         self.read_lane_for_role(
             self.map.still_latest(),
-            self.map.slots..self.map.places(),
+            (self.map.slots..self.map.places(), false),
             last,
             expected_role,
             frame,
@@ -582,6 +730,95 @@ mod tests {
 
     fn header(sequence: u64, bytes: u32) -> OcFrame {
         OcFrame { magic: OC_FRAME_MAGIC, sequence, bytes, ..Default::default() }
+    }
+
+    #[test]
+    fn ring_size_overflow_is_rejected() {
+        assert_eq!(ring_size_split(u32::MAX, u32::MAX, u32::MAX, u32::MAX), None);
+        assert!(ring_size_split(247, 1 << 28, 8, 1 << 28).is_some());
+    }
+
+    #[test]
+    fn old_companion_ring_still_reads_only_primary_and_ignores_reserved_tail() {
+        use crate::proto::{OC_ROLE_WIDE, PRIVATE_UHD_BYTES};
+        const LEGACY_SLOT_BYTES: usize = PRIVATE_UHD_BYTES + 1920 * 1080 * 3 / 2;
+        let mut w = RingWriter::create_with_still_bytes(4, 1, LEGACY_SLOT_BYTES as u32, 32).unwrap();
+        // Simulate the old optional capability in reserved page words (the reader
+        // must still honor the negotiated slot span, but never copy auxiliary data).
+        w.map.u32_at(44).store(u32::from_le_bytes(*b"LPC1"), Ordering::Relaxed);
+        let r = reader_of(&w);
+        let mut last = 0;
+        let mut frame = OcFrame::default();
+        let mut data = vec![0x35; LEGACY_SLOT_BYTES];
+        for sequence in 1..=6u64 {
+            let slot = w.begin();
+            let pixels = w.picture(slot);
+            pixels[..PRIVATE_UHD_BYTES].fill(sequence as u8);
+            pixels[PRIVATE_UHD_BYTES..].fill(81);
+            w.map.u32_at(w.map.slot_offset(slot) + 4).store(1, Ordering::Relaxed);
+            w.commit(
+                slot,
+                &OcFrame {
+                    magic: OC_FRAME_MAGIC,
+                    sequence,
+                    timestamp_ns: sequence * 17_000_000,
+                    width: 3840,
+                    height: 2160,
+                    stride: 3840,
+                    format: OC_FMT_NV12,
+                    bytes: PRIVATE_UHD_BYTES as u32,
+                    role: OC_ROLE_WIDE,
+                    fps: 60,
+                    reserved: [0, OC_ROLE_WIDE << 12],
+                    ..Default::default()
+                },
+            );
+            r.read_next_for_role(&mut last, Some(OC_ROLE_WIDE), &mut frame, &mut data).unwrap();
+            assert_eq!(frame.sequence, sequence);
+            assert_eq!(frame.bytes as usize, PRIVATE_UHD_BYTES);
+            assert!(data[..PRIVATE_UHD_BYTES].iter().all(|&x| x == sequence as u8));
+            assert!(data[PRIVATE_UHD_BYTES..].iter().all(|&x| x == 0x35));
+        }
+    }
+
+    #[test]
+    fn exact_slot_zoom_survives_seqlock_reads_and_still_is_independent() {
+        let mut w = RingWriter::create_with_still(2, 1, 4096).unwrap();
+        let r = reader_of(&w);
+        assert!(r.has_applied_zoom_support());
+        let mut last = 0;
+        let mut still_last = 0;
+        let mut f = OcFrame::default();
+        let mut buf = [0; 128];
+        for (seq, zoom) in [(1, 1000), (2, 812)] {
+            let slot = w.begin();
+            w.picture(slot)[..128].fill(seq as u8);
+            w.commit_with_zoom(slot, &header(seq, 128), zoom);
+        }
+        for (seq, zoom) in [(1, 1000), (2, 812)] {
+            assert_eq!(r.read_next_for_role_with_zoom(&mut last, None, &mut f, &mut buf), Ok(zoom));
+            assert_eq!((f.sequence, buf[0]), (seq, seq as u8));
+        }
+        let slot = w.begin_still().unwrap();
+        let mut still = header(1, 128);
+        still.set_still_tag(27);
+        still.set_exposure_bias_milli(-321);
+        w.commit_still_with_zoom(slot, &still, 735);
+        // Previous preview slot is reused for an unknown-zoom frame; never inherit 1000.
+        let slot = w.begin();
+        w.commit(slot, &header(3, 128));
+        assert_eq!(r.read_for_role_with_zoom(&mut last, None, &mut f, &mut []), Err(ReadError::TooBig));
+        assert_eq!(r.read_for_role_with_zoom(&mut last, None, &mut f, &mut buf), Ok(0));
+        assert_eq!(r.read_still_for_role_with_zoom(&mut still_last, None, &mut f, &mut buf), Ok(735));
+        assert_eq!(f, still);
+
+        // Ignore every reserved word from a legacy ring without the explicit marker.
+        w.map.u32_at(OFF_ZOOM_MARKER).store(0, Ordering::Relaxed);
+        let legacy = reader_of(&w);
+        assert!(!legacy.has_applied_zoom_support());
+        let slot = w.begin();
+        w.commit_with_zoom(slot, &header(4, 128), 622);
+        assert_eq!(legacy.read_for_role_with_zoom(&mut last, None, &mut f, &mut buf), Ok(0));
     }
 
     #[test]
@@ -627,6 +864,83 @@ mod tests {
         let slot = w.begin();
         w.commit(slot, &header(14, 60001));
         assert_eq!(r.read(&mut last, &mut f, &mut buffer), Err(ReadError::Corrupt));
+    }
+
+    #[test]
+    fn recording_uses_retained_order_and_exposes_real_overruns() {
+        let mut w = RingWriter::create(4, 4096).unwrap();
+        let r = reader_of(&w);
+        let mut f = OcFrame::default();
+        let mut buf = vec![0; 128];
+        let mut last = 0;
+        for n in 1..=3 {
+            put_frame(&mut w, n, 128);
+        }
+        for seq in 1..=3 {
+            assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
+            assert_eq!((last, f.sequence, buf[0]), (seq, seq, seq as u8));
+        }
+        for n in 4..=9 {
+            put_frame(&mut w, n, 128);
+        }
+        let before = last;
+        assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut []), Err(ReadError::TooBig));
+        assert_eq!(last, before); // retry for a larger allocation must not consume the oldest slot
+        for seq in 6..=9 {
+            assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
+            assert_eq!((last, f.sequence, buf[0]), (seq, seq, seq as u8));
+        }
+        assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Err(ReadError::Again));
+    }
+
+    #[test]
+    fn aborted_direct_preview_preserves_sequence_mapping_and_hides_partial_pixels() {
+        let mut w = RingWriter::create(4, 4096).unwrap();
+        let r = reader_of(&w);
+        for seq in 1..=4 {
+            put_frame(&mut w, seq, 128);
+        }
+        {
+            let mut reservation = w.reserve_preview();
+            reservation.pixels()[..17].fill(0xee);
+            // A concurrent reader cannot return the old header with newly written bytes.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let (mut last, mut f, mut buf) = (0, OcFrame::default(), [0; 128]);
+                        assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Err(ReadError::Again));
+                        assert_eq!(last, 0);
+                        assert_eq!(r.read(&mut last, &mut f, &mut buf), Ok(()));
+                        assert_eq!((last, buf[0], buf[127]), (4, 4, 4));
+                    })
+                    .join()
+                    .unwrap();
+            });
+            // Drop the partially written slot without commit.
+        }
+        assert_eq!(r.newest(), 4);
+        let (mut last, mut f, mut buf) = (0, OcFrame::default(), [0; 128]);
+        assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Err(ReadError::Again));
+        assert_eq!(last, 0);
+        // A subsequent ordinary preview (e.g. after stop/restart) repairs exactly
+        // the aborted slot, then the fixed recording reader sees retained order.
+        put_frame(&mut w, 5, 128);
+        for seq in 2..=5 {
+            assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
+            assert_eq!((last, f.sequence, buf[0], buf[127]), (seq, seq, seq as u8, seq as u8));
+        }
+        // Repeated aborted direct writes and wrap don't consume slots or sequences.
+        for seq in 6..=10 {
+            for _ in 0..2 {
+                let mut reservation = w.reserve_preview();
+                reservation.pixels()[..5].fill(0xfe);
+            }
+            let mut reservation = w.reserve_preview();
+            reservation.pixels()[..128].fill(seq as u8);
+            reservation.commit(&header(seq, 128), 0);
+            assert_eq!(r.read_next_for_role(&mut last, None, &mut f, &mut buf), Ok(()));
+            assert_eq!((last, f.sequence, buf[0], buf[127]), (seq, seq, seq as u8, seq as u8));
+        }
     }
 
     #[test]

@@ -26,8 +26,10 @@
 //!
 //! The session's logic ([`CodecSession`], [`Layout`]) is over a [`Codec`]: MediaCodec on Android (`ffi`), a fake in the
 //! host tests.
-use crate::backend::{BitrateMode, Coding, EncoderConfig, Polled, Session};
+use crate::backend::{BitrateMode, Coding, EncoderConfig, InputStageTiming, Polled, Session};
+use crate::copy_pool;
 use std::sync::atomic::{AtomicU8, Ordering};
+use xh_core::strips::Strips;
 
 /// MediaCodecInfo.EncoderCapabilities bitrate modes (`KEY_BITRATE_MODE`).
 pub const BITRATE_MODE_CQ: i32 = 0;
@@ -267,6 +269,9 @@ pub struct BufferInfo {
 
 /// What a session needs of a MediaCodec encoder (the AMediaCodec calls backend_ndk.c made).
 pub trait Codec: Send {
+    fn open_info(&self) -> Option<&str> {
+        None
+    }
     /// An input buffer's index, or < 0 (after `timeout_us`).
     fn dequeue_input(&mut self, timeout_us: i64) -> isize;
     fn input_buffer(&mut self, index: usize) -> Option<&mut [u8]>;
@@ -363,6 +368,35 @@ impl Layout {
         self.stride as usize * (self.slice_height as usize + self.coded_height as usize / 2)
     }
 
+    /// Shared validation for the serial packer and parallel NV12 row copies.
+    pub(crate) fn checked_byte_counts(&self) -> Option<(usize, usize)> {
+        let (w, h, cw, ch) =
+            (self.width as usize, self.height as usize, self.coded_width as usize, self.coded_height as usize);
+        let (ib, cb, stride, slice) =
+            (self.input_bytes as usize, self.codec_bytes as usize, self.stride as usize, self.slice_height as usize);
+        if w == 0
+            || h == 0
+            || (w | h | cw | ch) & 1 != 0
+            || cw < w
+            || ch < h
+            || !matches!(ib, 1 | 2)
+            || !matches!(cb, 1 | 2)
+            || stride < cw.checked_mul(cb)?
+            || slice < ch
+        {
+            return None;
+        }
+        Some((w.checked_mul(h.checked_add(h / 2)?)?.checked_mul(ib)?, stride.checked_mul(slice.checked_add(ch / 2)?)?))
+    }
+
+    pub(crate) fn tightly_packed(&self) -> bool {
+        self.input_bytes == self.codec_bytes
+            && self.width == self.coded_width
+            && self.height == self.coded_height
+            && self.width.checked_mul(self.input_bytes) == Some(self.stride)
+            && self.height == self.slice_height
+    }
+
     /// A fed frame into the codec's buffer `to`: each row (converted between 8 and 16 bits: an 8-bit sample is v *
     /// 257 in 16, the low 6 bits cleared; a 16-bit sample is its high byte in 8), the last column and row repeated to
     /// the codec's size. False when either is too small or a size is odd.
@@ -370,15 +404,13 @@ impl Layout {
         let (w, h) = (self.width as usize, self.height as usize);
         let (cw, ch) = (self.coded_width as usize, self.coded_height as usize);
         let (ib, cb, stride) = (self.input_bytes as usize, self.codec_bytes as usize, self.stride as usize);
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || cw < w || ch < h || cw % 2 != 0 || ch % 2 != 0 {
+        let Some((src_bytes, dst_bytes)) = self.checked_byte_counts() else { return false };
+        if frame.len() < src_bytes || to.len() < dst_bytes {
             return false;
         }
-        if !matches!(ib, 1 | 2)
-            || !matches!(cb, 1 | 2)
-            || frame.len() < self.frame_bytes()
-            || to.len() < self.buffer_bytes()
-        {
-            return false;
+        if self.tightly_packed() {
+            to[..src_bytes].copy_from_slice(&frame[..src_bytes]);
+            return true;
         }
         let sample = |row: &[u8], i: usize| -> u32 {
             if ib == 2 {
@@ -523,6 +555,8 @@ pub struct CodecSession<C: Codec> {
     eos_queued: bool,
     /// the codec was given an end of stream: it takes no frame until it is flushed
     ended: bool,
+    input_timing: Option<InputStageTiming>,
+    input_copies: Option<Strips>,
 }
 
 /// The encoders flushed after a drain to code again, this process (the helper's 60 s line).
@@ -530,7 +564,16 @@ pub static RESTARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 impl<C: Codec> CodecSession<C> {
     pub fn new(codec: C, layout: Layout, coding: Coding) -> CodecSession<C> {
-        CodecSession { codec, layout, coding, pending_headers: None, eos_queued: false, ended: false }
+        CodecSession {
+            codec,
+            layout,
+            coding,
+            pending_headers: None,
+            eos_queued: false,
+            ended: false,
+            input_timing: None,
+            input_copies: None,
+        }
     }
 
     /// A codec past its end of stream flushed before its next frame or drain (2026-12-11, zm110). CMCapture keeps one
@@ -561,14 +604,26 @@ impl<C: Codec> Session for CodecSession<C> {
         // the first frame after a drain is a key frame: the movie that starts there opens with one
         let force_key = force_key || self.ended;
         self.restart()?;
+        let start = self.input_timing.as_ref().map(|_| std::time::Instant::now());
         let ix = self.codec.dequeue_input(10_000);
+        if let Some((timing, start)) = self.input_timing.as_mut().zip(start) {
+            timing.dequeue.note(start.elapsed());
+            timing.dequeue_busy = timing.dequeue_busy.saturating_add(u64::from(ix < 0));
+        }
         if ix < 0 {
             return Err(libc::EAGAIN);
         }
         let ix = ix as usize;
         let size = self.layout.buffer_bytes();
         let layout = self.layout;
-        let placed = self.codec.input_buffer(ix).is_some_and(|input| layout.place(frame, input));
+        let start = self.input_timing.as_ref().map(|_| std::time::Instant::now());
+        let placed = self.codec.input_buffer(ix).is_some_and(|input| match self.input_copies.as_mut() {
+            None => layout.place(frame, input),
+            Some(copies) => copy_pool::copy(copies, frame, input, layout),
+        });
+        if let Some((timing, start)) = self.input_timing.as_mut().zip(start) {
+            timing.copy.note(start.elapsed());
+        }
         if !placed {
             self.codec.queue_input(ix, 0, 0, 0);
             return Err(libc::EINVAL);
@@ -576,11 +631,34 @@ impl<C: Codec> Session for CodecSession<C> {
         if force_key {
             let _ = self.codec.request_sync();
         }
-        if self.codec.queue_input(ix, size, pts_us as u64, 0) {
+        let start = self.input_timing.as_ref().map(|_| std::time::Instant::now());
+        let queued = self.codec.queue_input(ix, size, pts_us as u64, 0);
+        if let Some((timing, start)) = self.input_timing.as_mut().zip(start) {
+            timing.queue.note(start.elapsed());
+        }
+        if queued {
             Ok(())
         } else {
             Err(libc::EIO)
         }
+    }
+
+    fn enable_input_timing(&mut self) {
+        self.input_timing = Some(InputStageTiming::default());
+    }
+
+    fn enable_movie_copy(&mut self) {
+        if self.input_copies.is_none()
+            && matches!((self.layout.width, self.layout.height), (1920, 1080) | (3840, 2160))
+            && self.layout.input_bytes == 1
+            && self.layout.codec_bytes == 1
+        {
+            self.input_copies = Some(copy_pool::new("oneios-encoder-input"));
+        }
+    }
+
+    fn input_timing(&self) -> Option<InputStageTiming> {
+        self.input_timing
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), i32> {
@@ -599,7 +677,7 @@ impl<C: Codec> Session for CodecSession<C> {
         self.restart()?; // a drain after a drain: its own end of stream
         let ix = self.codec.dequeue_input(10_000);
         if ix < 0 {
-            return Err(libc::EAGAIN);
+            return Err(if ix == INFO_TRY_AGAIN_LATER { libc::EAGAIN } else { libc::EIO });
         }
         self.eos_queued = self.codec.queue_input(ix as usize, 0, 0, BUFFER_FLAG_END_OF_STREAM);
         if self.eos_queued {
@@ -665,16 +743,24 @@ impl<C: Codec> Session for CodecSession<C> {
     fn coding(&self) -> Coding {
         self.coding
     }
+
+    fn open_info(&self) -> Option<String> {
+        self.codec.open_info().map(|component| format!(
+            "{component}; visible={}x{} coded={}x{} input_sample_bytes={} codec_sample_bytes={} stride={} slice_height={}",
+            self.layout.width, self.layout.height, self.layout.coded_width, self.layout.coded_height,
+            self.layout.input_bytes, self.layout.codec_bytes, self.layout.stride, self.layout.slice_height,
+        ))
+    }
 }
 
 /// The size an encoder codes a width x height picture at: at least its smallest (`min`), rounded up to its
-/// alignment (`align`, a power of two; 2 at least: 4:2:0).
-pub fn coded_size(width: u32, height: u32, min: (u32, u32), align: (u32, u32)) -> (u32, u32) {
+/// alignment (`align`, a power of two; 2 at least: 4:2:0). `None` when the aligned size exceeds `u32`.
+pub fn coded_size(width: u32, height: u32, min: (u32, u32), align: (u32, u32)) -> Option<(u32, u32)> {
     let up = |v: u32, m: u32, a: u32| {
         let a = a.max(2);
-        v.max(m).div_ceil(a) * a
+        v.max(m).div_ceil(a).checked_mul(a)
     };
-    (up(width, min.0, align.0), up(height, min.1, align.1))
+    Some((up(width, min.0, align.0)?, up(height, min.1, align.1)?))
 }
 
 /// Keep a working selection if a codec advertised for this stream refuses
@@ -744,6 +830,8 @@ mod ffi {
         fn AMediaCodec_flush(c: *mut AMediaCodec) -> i32;
         fn AMediaCodec_delete(c: *mut AMediaCodec) -> i32;
         fn AMediaCodec_setParameters(c: *mut AMediaCodec, params: *const AMediaFormat) -> i32;
+        fn AMediaCodec_getName(c: *mut AMediaCodec, name: *mut *mut c_char) -> i32;
+        fn AMediaCodec_releaseName(c: *mut AMediaCodec, name: *mut c_char);
         fn AMediaCodec_getInputFormat(c: *mut AMediaCodec) -> *mut AMediaFormat;
         fn AMediaCodec_getOutputFormat(c: *mut AMediaCodec) -> *mut AMediaFormat;
         fn AMediaFormat_getBuffer(
@@ -924,7 +1012,7 @@ mod ffi {
         }
 
         /// The size it codes a width x height picture at (its smallest, its alignment).
-        pub fn coded_size(&self, width: u32, height: u32) -> (u32, u32) {
+        pub fn coded_size(&self, width: u32, height: u32) -> Option<(u32, u32)> {
             coded_size(width, height, (self.widths.0, self.heights.0), self.align)
         }
     }
@@ -1027,7 +1115,7 @@ mod ffi {
     }
 
     /// A started MediaCodec encoder; stopped and deleted on drop.
-    struct MediaCodec(*mut AMediaCodec, u32);
+    struct MediaCodec(*mut AMediaCodec, u32, String);
 
     // SAFETY: an AMediaCodec may be used from any thread, one at a time (the session is behind the device's lock or
     // the helper's one thread).
@@ -1113,14 +1201,35 @@ mod ffi {
                 }
                 set_open_step(5);
                 let (mut stride, mut slice) = (-1, -1);
+                let (mut rw, mut rh, mut rate, mut reported_color) = (-1, -1, -1, -1);
                 let input = AMediaCodec_getInputFormat(c);
                 if !input.is_null() {
                     AMediaFormat_getInt32(input, c"stride".as_ptr(), &mut stride);
                     AMediaFormat_getInt32(input, c"slice-height".as_ptr(), &mut slice);
+                    AMediaFormat_getInt32(input, AMEDIAFORMAT_KEY_WIDTH, &mut rw);
+                    AMediaFormat_getInt32(input, AMEDIAFORMAT_KEY_HEIGHT, &mut rh);
+                    AMediaFormat_getInt32(input, AMEDIAFORMAT_KEY_FRAME_RATE, &mut rate);
+                    AMediaFormat_getInt32(input, AMEDIAFORMAT_KEY_COLOR_FORMAT, &mut reported_color);
                     AMediaFormat_delete(input);
                 }
+                // Report the component actually instantiated, including a
+                // create-by-type or optional-parameter fallback, rather than
+                // mistaking a name from the capability inventory for proof.
+                let mut actual_name: *mut c_char = std::ptr::null_mut();
+                let actual = if AMediaCodec_getName(c, &mut actual_name) == AMEDIA_OK && !actual_name.is_null() {
+                    let value = CStr::from_ptr(actual_name).to_string_lossy().into_owned();
+                    AMediaCodec_releaseName(c, actual_name);
+                    value
+                } else {
+                    "unknown".to_owned()
+                };
+                // -1 means the codec did not report the optional input key.
+                let info = format!(
+                    "component={actual} configured={width}x{height}@{} color={} bps={} low_latency={} operating_rate={:?} reported_input={}x{}@{} color={}",
+                    params.fps, color, params.bitrate_bps, params.low_latency, params.operating_rate, rw, rh, rate, reported_color,
+                );
                 set_open_step(0);
-                Some((MediaCodec(c, codec), stride, slice))
+                Some((MediaCodec(c, codec, info), stride, slice))
             }
         }
     }
@@ -1136,6 +1245,10 @@ mod ffi {
     }
 
     impl Codec for MediaCodec {
+        fn open_info(&self) -> Option<&str> {
+            Some(&self.2)
+        }
+
         fn dequeue_input(&mut self, timeout_us: i64) -> isize {
             // SAFETY: our codec.
             unsafe { AMediaCodec_dequeueInputBuffer(self.0, timeout_us) }
@@ -1270,7 +1383,7 @@ mod ffi {
             config: &EncoderConfig,
         ) -> Option<Box<dyn Session>> {
             let caps = caps(codec).ok();
-            let (cw, ch) = caps.map_or((width, height), |c| c.coded_size(width, height));
+            let (cw, ch) = caps.map_or(Some((width, height)), |c| c.coded_size(width, height))?;
             let name = caps.map(|c| c.name.as_c_str()).filter(|n| !n.is_empty());
             let ten = input == MEDIA_PIXFMT_P010;
             let refused =
@@ -1321,6 +1434,7 @@ mod tests {
     /// A codec of input buffers of `cap` bytes whose output is what was queued, as it was given.
     #[derive(Default)]
     struct Fake {
+        info: Option<String>,
         cap: usize,
         inputs: Vec<Vec<u8>>,
         queued: Vec<(usize, usize, u64, u32)>,
@@ -1339,6 +1453,9 @@ mod tests {
     }
 
     impl Codec for Fake {
+        fn open_info(&self) -> Option<&str> {
+            self.info.as_deref()
+        }
         fn dequeue_input(&mut self, _timeout_us: i64) -> isize {
             if self.busy {
                 return -1;
@@ -1427,12 +1544,45 @@ mod tests {
             (0, 0x41, 1),
         ] {
             s.codec.outputs.push((vec![byte], BufferInfo { size: 1, flags, ..Default::default() }));
-            assert_eq!(crate::helper::after_feed(&link, 17, &mut s, &mut buf), count);
+            assert_eq!(crate::helper::after_feed(&link, 17, &mut s, &mut buf, true), Ok(count));
             let msg = crate::link::EncMsg::receive(&mut receiver).unwrap();
             assert_eq!((msg.session, msg.len), (17, 1));
             std::io::Read::read_exact(&mut receiver, &mut buf[..1]).unwrap();
             assert_eq!(buf[0], byte);
         }
+    }
+
+    #[test]
+    fn open_info_distinguishes_component_config_and_encoder_input_layout() {
+        let layout = Layout::new(1, 1, 3840, 2160, 3840, 2176).with_rows(4096, 2176);
+        let actual = "component=c2.test.hardware configured=3840x2176@60 color=21 bps=60000000";
+        let encoder =
+            CodecSession::new(Fake { info: Some(actual.into()), ..Default::default() }, layout, Coding::Eight);
+        let info = encoder.open_info().unwrap();
+        assert!(info.contains(actual));
+        assert!(info.contains("visible=3840x2160 coded=3840x2176"));
+        assert!(info.contains("stride=4096 slice_height=2176"));
+        let ordinary = CodecSession::new(Fake::default(), layout, Coding::Eight);
+        assert_eq!(ordinary.open_info(), None);
+    }
+
+    #[test]
+    fn input_timing_observes_only_enabled_attempts_and_keeps_busy_distinct() {
+        let mut s =
+            CodecSession::new(Fake { cap: 16, ..Default::default() }, Layout::new(1, 1, 2, 2, 2, 2), Coding::Eight);
+        assert_eq!(s.feed(&NV12_2X2, 1, false), Ok(()));
+        assert!(s.input_timing().is_none());
+        s.enable_input_timing();
+        s.codec.busy = true;
+        assert_eq!(s.feed(&NV12_2X2, 2, false), Err(libc::EAGAIN));
+        s.codec.busy = false;
+        assert_eq!(s.feed(&NV12_2X2, 2, false), Ok(()));
+        let t = s.input_timing().unwrap();
+        assert_eq!(t.dequeue_busy, 1);
+        assert_eq!(t.dequeue.summary()[0], 2);
+        assert_eq!(t.copy.summary()[0], 1);
+        assert_eq!(t.queue.summary()[0], 1);
+        assert_eq!(s.codec.queued.len(), 2);
     }
 
     #[test]
@@ -1621,6 +1771,70 @@ mod tests {
     }
 
     #[test]
+    fn native_movie_pool_places_padded_inputs_before_queue_and_keeps_pts() {
+        for layout in [
+            Layout::new(1, 1, 3840, 2160, 3904, 2176).with_rows(4096, 2192),
+            Layout::new(1, 1, 1920, 1080, 1920, 1088).with_rows(2048, 1104),
+        ] {
+            let cap = layout.buffer_bytes() + 17;
+            let frame: Vec<u8> = (0..layout.frame_bytes()).map(|i| (i % 251) as u8).collect();
+            let mut expected = vec![0; cap];
+            assert!(layout.place(&frame, &mut expected));
+            let mut session = CodecSession::new(Fake { cap, ..Fake::default() }, layout, Coding::Eight);
+            assert!(session.input_copies.is_none());
+            session.enable_input_timing();
+            session.enable_movie_copy();
+            assert!(session.input_copies.is_some());
+            session.feed(&frame, 789_123, true).unwrap();
+            assert_eq!(session.codec.inputs[0], expected);
+            assert_eq!(session.codec.queued, [(0, layout.buffer_bytes(), 789_123, 0)]);
+            assert_eq!(session.codec.sync_requests, [0]);
+            assert_eq!(session.input_timing().unwrap().copy.summary()[0], 1);
+        }
+
+        for other in [
+            Layout::new(1, 1, 1280, 720, 1280, 720),
+            Layout::new(2, 2, 3840, 2160, 3840, 2160),
+            Layout::new(2, 1, 3840, 2160, 3840, 2160),
+        ] {
+            let mut untouched = CodecSession::new(Fake::default(), other, Coding::Eight);
+            untouched.enable_movie_copy();
+            assert!(untouched.input_copies.is_none());
+        }
+    }
+
+    #[test]
+    fn packed_native_movie_copies_exact_frame_without_touching_buffer_tail() {
+        for (sample_bytes, w, h) in [(1u32, 3840u32, 2160u32), (2, 4, 4)] {
+            let layout = Layout::new(sample_bytes, sample_bytes, w, h, w, h);
+            let len = layout.frame_bytes();
+            let mut frame: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            frame.extend_from_slice(&[0xfa; 9]);
+            let mut input = vec![0x5a; layout.buffer_bytes() + 17];
+            assert!(layout.place(&frame, &mut input));
+            assert_eq!(&input[..len], &frame[..len]);
+            assert_eq!(&input[len..], &[0x5a; 17]);
+            assert!(!layout.place(&frame[..len - 1], &mut input));
+            assert!(!layout.place(&frame, &mut input[..len - 1]));
+        }
+    }
+
+    #[test]
+    fn padded_nv12_still_extends_edges_and_respects_plane_gap() {
+        let layout = Layout::new(1, 1, 2, 2, 4, 4).with_rows(8, 6);
+        let mut input = vec![0xaa; layout.buffer_bytes()];
+        assert!(layout.place(&NV12_2X2, &mut input));
+        assert_eq!(&input[..4], &[1, 2, 2, 2]);
+        assert_eq!(&input[8..12], &[3, 4, 4, 4]);
+        assert_eq!(&input[16..20], &[3, 4, 4, 4]);
+        assert_eq!(&input[24..28], &[3, 4, 4, 4]);
+        assert_eq!(&input[28..48], &[0xaa; 20]);
+        assert_eq!(&input[48..52], &[5, 6, 5, 6]);
+        assert_eq!(&input[56..60], &[5, 6, 5, 6]);
+        assert_eq!(&input[60..], &[0xaa; 4]);
+    }
+
+    #[test]
     fn main10_takes_p010_as_it_is_and_pads_to_the_codec() {
         // 84x84 P010 into a codec of 96x96 with a stride of 256 bytes and 112 luma rows (its input format's)
         let layout = Layout::new(2, 2, 84, 84, 96, 96).with_rows(256, 112);
@@ -1716,10 +1930,11 @@ mod tests {
 
     #[test]
     fn coded_sizes() {
-        assert_eq!(coded_size(84, 84, (96, 96), (2, 2)), (96, 96));
-        assert_eq!(coded_size(84, 84, (128, 128), (16, 16)), (128, 128));
-        assert_eq!(coded_size(130, 98, (96, 96), (16, 8)), (144, 104));
-        assert_eq!(coded_size(84, 84, (0, 0), (0, 0)), (84, 84)); // no capabilities: as it is
+        assert_eq!(coded_size(84, 84, (96, 96), (2, 2)), Some((96, 96)));
+        assert_eq!(coded_size(84, 84, (128, 128), (16, 16)), Some((128, 128)));
+        assert_eq!(coded_size(130, 98, (96, 96), (16, 8)), Some((144, 104)));
+        assert_eq!(coded_size(84, 84, (0, 0), (0, 0)), Some((84, 84))); // no capabilities: as it is
+        assert_eq!(coded_size(u32::MAX, 84, (0, 0), (16, 2)), None); // aligned size exceeds u32: refused, not wrapped
     }
 
     #[test]

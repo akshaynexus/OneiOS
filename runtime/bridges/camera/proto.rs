@@ -30,6 +30,8 @@ pub const CAM_HELPER_PREVIEW_MAX_WIDTH: u32 = 4096;
 pub const CAM_HELPER_PREVIEW_MAX_HEIGHT: u32 = 2160;
 pub const CAM_HELPER_PREVIEW_BYTES_MAX: u32 = CAM_HELPER_PREVIEW_MAX_WIDTH * CAM_HELPER_PREVIEW_MAX_HEIGHT * 3 / 2;
 pub const OC_MAX_CAMERAS: u32 = 8;
+/// Exact UHD primary payload length.
+pub const PRIVATE_UHD_BYTES: usize = 3840 * 2160 * 3 / 2;
 
 /// Which camera (`OC_ROLE_*`). The S24 Ultra's five: S5KHP2 wide, S5K3LU front, IMX564 ultra-wide, IMX754 3x,
 /// IMX854 5x.
@@ -99,6 +101,23 @@ pub const OC_ROLE_ULTRAWIDE: u32 = Role::Ultrawide as u32;
 pub const OC_ROLE_TELE3: u32 = Role::Tele3 as u32;
 pub const OC_ROLE_TELE5: u32 = Role::Tele5 as u32;
 pub const OC_ROLE_OTHER: u32 = Role::Other as u32;
+
+/// Optional helper/host feature map in the unused `Kind::Cameras` header fields:
+/// `c = FVM1`, `seq = bits`. The OcCamera array stays byte-for-byte compatible.
+/// Each named role has 12 bits: normal-session YUV geometry × fixed AE range.
+/// This is requestability, not evidence of sustained capture or encoded FPS.
+pub const FIXED_VIDEO_MAP_V1: u32 = u32::from_le_bytes(*b"FVM1");
+pub const FIXED_VIDEO_SIZES: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (3840, 2160)];
+pub const FIXED_VIDEO_RATES: [u32; 4] = [24, 30, 60, 120];
+
+pub fn fixed_video_mode_bit(role: u32, width: u32, height: u32, fps: u32) -> Option<u64> {
+    if !(OC_ROLE_WIDE..=OC_ROLE_TELE5).contains(&role) {
+        return None;
+    }
+    let size = FIXED_VIDEO_SIZES.iter().position(|&wh| wh == (width, height))?;
+    let rate = FIXED_VIDEO_RATES.iter().position(|&hz| hz == fps)?;
+    Some(1 << (((role - 1) as usize * FIXED_VIDEO_SIZES.len() + size) * FIXED_VIDEO_RATES.len() + rate))
+}
 
 /// Y plane, then interleaved CbCr at half size; rows `stride` apart.
 pub const OC_FMT_NV12: u32 = 1;
@@ -188,6 +207,14 @@ pub struct OcFrame {
 }
 
 impl OcFrame {
+    /// Physical member actually reported in the logical result for this preview frame, not
+    /// the lens requested by the UI. Leaves `role` (session/transport identity) unchanged.
+    pub fn logical_active_role(&self) -> Option<u32> {
+        let role = (self.reserved[1] >> 12) & 0xf;
+        (self.still_tag() == 0 && matches!(role, OC_ROLE_WIDE | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5))
+            .then_some(role)
+    }
+
     /// Still capture request tag stored in `reserved[0]` (`0` for preview frames, non-zero for stills).
     /// Keeps `OcFrame`'s 64-byte C wire layout (`drivers/camera/oneios_camera_proto.h`) unchanged.
     pub fn still_tag(&self) -> u32 {
@@ -300,6 +327,19 @@ const _: () = assert!(std::mem::size_of::<OneiosCameraCommand>() == 24, "the com
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_feedback_never_impersonates_session_or_still_role() {
+        for bits in 0..16 {
+            let mut frame =
+                OcFrame { role: OC_ROLE_WIDE, reserved: [0, 0xff00_0fff | (bits << 12)], ..Default::default() };
+            let actual = frame.logical_active_role();
+            assert_eq!(actual, matches!(bits, 1 | 3 | 4 | 5).then_some(bits));
+            assert_eq!(frame.role, OC_ROLE_WIDE);
+            frame.set_still_tag(9);
+            assert_eq!(frame.logical_active_role(), None);
+        }
+    }
 
     #[test]
     fn roles() {

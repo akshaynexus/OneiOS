@@ -340,6 +340,10 @@ static kEntries: &[Entry] = &[
     e!("security.mac.amfi.developer_mode_status", [0], || i32(1)),
     e!("kern.oneios_jailbreak", [0], || i32(i64::from(BOOT_JAILBREAK.load(Ordering::Acquire)))),
     e!("security.mac.sandbox.sentinel", [0], || str(c".sb-00000000")),
+    e!("kern.oneios_camera_touch_idle60", [0], || {
+        let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+        crate::camera_touch_idle::read_for(exe.to_bytes()).map_or(Value::Missing, |v| i32(i64::from(v)))
+    }),
 ];
 const kCount: c_int = kEntries.len() as c_int;
 const kSyntheticBase: c_int = 0x1000; // OIDs {kSyntheticBase + index}
@@ -381,7 +385,8 @@ fn by_oid(oid: &[c_int]) -> Option<usize> {
 fn table_request(e: &Entry, a: &[u64]) -> Sys {
     if a[4] != 0 {
         // XNU hvg_sysctl.c registers this integer without CTLFLAG_WR. Boot policy is read-only.
-        return if matches!(e.name, "kern.hv_vmm_present" | "kern.oneios_jailbreak") {
+        return if matches!(e.name, "kern.hv_vmm_present" | "kern.oneios_jailbreak" | "kern.oneios_camera_touch_idle60")
+        {
             Sys::fail(d::EPERM_)
         } else {
             Sys::ok(0)

@@ -30,6 +30,7 @@ mod bsd_net;
 mod bsd_proc;
 mod bsd_sysctl;
 mod bt;
+mod camera_touch_idle;
 mod carplay;
 mod codec;
 mod codesign;
@@ -111,12 +112,6 @@ pub struct BootCliOptions {
 }
 
 static BOOT_CLI: std::sync::Mutex<Option<BootCliOptions>> = std::sync::Mutex::new(None);
-
-pub fn with_boot_cli<R>(f: impl FnOnce(&BootCliOptions) -> R) -> R {
-    let mut guard = BOOT_CLI.lock().unwrap_or_else(|e| e.into_inner());
-    let opts = guard.get_or_insert_with(BootCliOptions::default);
-    f(opts)
-}
 
 fn with_boot_cli_mut<R>(f: impl FnOnce(&mut BootCliOptions) -> R) -> R {
     let mut guard = BOOT_CLI.lock().unwrap_or_else(|e| e.into_inner());
@@ -771,6 +766,7 @@ mod main_cpp {
             crate::baseband::init();
             crate::brightness::init();
             iokit::init();
+            crate::camera_touch_idle::init(cstr(root));
             hostlink::init(); // before the first fork: any process sets a sensor's rate, one has the panel link
             if !battery_socket.is_null() && hostlink::serve_battery(cstr(battery_socket)) && !battery::wait_for_report()
             {

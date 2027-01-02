@@ -32,6 +32,11 @@ pub enum Kind {
     Still = 9,
     /// helper -> xnuhost: a still frame is in the ring's still lane; seq = its sequence, a = tag
     StillFrame = 10,
+    /// Optional helper -> host capability before Cameras. A separate message so old peers ignore it;
+    /// LGV1 exact UHD30 or LGV2 independent eligible tuple bitmap.
+    LogicalVideo = 11,
+    /// Exact LPH1 preview + processed still; a=Wide, b/c=preview, d=30, status=still dimensions, seq=zoom milli.
+    StartLogicalPhoto = 12,
 }
 
 impl Kind {
@@ -47,6 +52,8 @@ impl Kind {
             Kind::Control,
             Kind::Still,
             Kind::StillFrame,
+            Kind::LogicalVideo,
+            Kind::StartLogicalPhoto,
         ]
         .into_iter()
         .find(|k| *k as u32 == kind)
@@ -123,11 +130,6 @@ pub struct MeteringRegion {
 impl MeteringRegion {
     pub fn is_empty(self) -> bool {
         self.weight <= 0 || self.x1 <= self.x0 || self.y1 <= self.y0
-    }
-
-    /// Maps normalized 0..=10000 coordinates to sensor active-array pixel coordinates `[x0, y0, x1, y1, weight]`.
-    pub fn to_sensor_array(self, array_w: i32, array_h: i32) -> Option<[i32; 5]> {
-        self.to_active_array(0, 0, array_w, array_h)
     }
 
     /// Maps normalized 0..=10000 coordinates into an explicit `ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE`
@@ -492,16 +494,236 @@ impl ControlState {
             steps.clamp(lo, hi)
         })
     }
-
-    /// Converts milli-EV bias into Android `ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION` steps (default 1/3 EV step).
-    pub fn ae_compensation_steps(&self) -> Option<i32> {
-        self.ae_compensation_steps_for(1, 3, -12, 12)
-    }
 }
 
 /// `struct cam_msg { uint32_t kind, status, a, b, c, d; uint64_t seq; }`
 pub const START_FLAG_RAW_STILL: u64 = 1;
+/// Original fixed AE request. It can describe a Photo stream with a full-size still.
 pub const START_FLAG_FIXED_FPS: u64 = 2;
+/// Profiled Video: single exact YUV stream, RECORD template and ordered reads.
+pub const START_FLAG_EXACT_VIDEO: u64 = 4;
+/// Opt into one unbound rear logical capture, never a legacy physical fallback.
+/// For LGV2 logical-only Starts, status is initial zoom milli-units (600–5000); 0 is legacy 1x.
+pub const START_FLAG_LOGICAL_VIDEO: u64 = 8;
+/// Requires a separate LPV1 eligible tuple and positive initial global framing (milli-units).
+pub const START_FLAG_PRIVATE_VIDEO: u64 = 16;
+pub const START_FLAGS_SUPPORTED: u64 = START_FLAG_RAW_STILL
+    | START_FLAG_FIXED_FPS
+    | START_FLAG_EXACT_VIDEO
+    | START_FLAG_LOGICAL_VIDEO
+    | START_FLAG_PRIVATE_VIDEO;
+pub const LOGICAL_VIDEO_CAP_V1: u32 = u32::from_le_bytes(*b"LGV1");
+/// a = complete rear role mask, seq = eligible geometry/rate bitmap; b/c/d = 0.
+pub const LOGICAL_VIDEO_CAP_V2: u32 = u32::from_le_bytes(*b"LGV2");
+/// LGV1 peers understand UHD30 only. LGV2 carries independently eligible exact tuples.
+pub const LOGICAL_VIDEO_MODE: (u32, u32, u32) = (3840, 2160, 30);
+pub const LOGICAL_VIDEO_REAR_ROLES: u8 = (1 << crate::proto::OC_ROLE_WIDE)
+    | (1 << crate::proto::OC_ROLE_ULTRAWIDE)
+    | (1 << crate::proto::OC_ROLE_TELE3)
+    | (1 << crate::proto::OC_ROLE_TELE5);
+
+/// LPH1 is independent of all recording tuples. It offers a native 4:3 preview and full-size
+/// processed still on the same calibrated rear parent, not proof configureStreams will accept both.
+pub type PhotoGeometry = ((u32, u32), (u32, u32));
+pub const LOGICAL_PHOTO_CAP_V1: u32 = u32::from_le_bytes(*b"LPH1");
+/// LPH2 is independent of LPH1; only the qualified Wide processed still.
+pub const LOGICAL_PHOTO_CAP_V2: u32 = u32::from_le_bytes(*b"LPH2");
+/// LPH3 offers the independently qualified complete rear 24 MP logical route; each returned frame still needs actual result evidence.
+pub const LOGICAL_PHOTO_CAP_V3: u32 = u32::from_le_bytes(*b"LPH3");
+
+pub const HIGHRES_PHOTO_SIZES: [(u32, u32); 2] = [(5712, 4284), (8160, 6120)];
+pub const HIGHRES_PHOTO_PREVIEW: (u32, u32) = (1440, 1080);
+pub const HIGHRES_PHOTO_MASK: u32 = 3;
+pub const HIGHRES_PHOTO_MAX_BYTES: u32 = 8160 * 6120 * 3 / 2;
+pub fn highres_photo_size_bit(size: (u32, u32)) -> Option<u32> {
+    HIGHRES_PHOTO_SIZES.iter().position(|&s| s == size).map(|i| 1 << i)
+}
+pub fn highres_photo_zoom_allowed(size: (u32, u32), milli: u32) -> bool {
+    match highres_photo_size_bit(size) {
+        Some(1) => (600..=5000).contains(&milli),
+        Some(2) => milli == 1000,
+        _ => false,
+    }
+}
+/// Actual returned member, never inferred from the requested zoom. A zero
+/// applied zoom is unknown on preview only; stills always require evidence.
+pub fn highres_photo_frame_allowed(size: (u32, u32), role: u32, milli: u32, still: bool) -> bool {
+    let roles = match highres_photo_size_bit(size) {
+        Some(1) => u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        Some(2) => 1 << crate::proto::Role::Wide as u32,
+        _ => return false,
+    };
+    role < 32 && roles & (1 << role) != 0 && (highres_photo_zoom_allowed(size, milli) || (!still && milli == 0))
+}
+
+pub fn logical_highres_photo_capability() -> Msg {
+    Msg {
+        status: LOGICAL_PHOTO_CAP_V3,
+        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        b: pack_dims(HIGHRES_PHOTO_PREVIEW.0, HIGHRES_PHOTO_PREVIEW.1),
+        c: 1,
+        ..Msg::new(Kind::LogicalVideo)
+    }
+}
+
+pub fn logical_highres_photo_offer(m: &Msg) -> bool {
+    m.kind == Kind::LogicalVideo as u32
+        && m.status == LOGICAL_PHOTO_CAP_V3
+        && m.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && unpack_dims(m.b) == Some(HIGHRES_PHOTO_PREVIEW)
+        && m.c == 1
+        && m.d == 0
+        && m.seq == 0
+}
+
+pub fn highres_photo_capability(mask: u32) -> Option<Msg> {
+    (mask != 0 && mask & !HIGHRES_PHOTO_MASK == 0).then_some(Msg {
+        status: LOGICAL_PHOTO_CAP_V2,
+        a: 1 << crate::proto::Role::Wide as u32,
+        b: pack_dims(HIGHRES_PHOTO_PREVIEW.0, HIGHRES_PHOTO_PREVIEW.1),
+        c: mask,
+        ..Msg::new(Kind::LogicalVideo)
+    })
+}
+pub fn highres_photo_offer(m: &Msg) -> Option<u32> {
+    (m.kind == Kind::LogicalVideo as u32
+        && m.status == LOGICAL_PHOTO_CAP_V2
+        && m.a == 1 << crate::proto::Role::Wide as u32
+        && unpack_dims(m.b) == Some(HIGHRES_PHOTO_PREVIEW)
+        && m.d == 0
+        && m.seq == 0
+        && m.c != 0
+        && m.c & !HIGHRES_PHOTO_MASK == 0)
+        .then_some(m.c)
+}
+
+pub(crate) fn photo_preview((w, h): (u32, u32)) -> bool {
+    (1440..=1920).contains(&w) && (1080..=1440).contains(&h) && w % 2 == 0 && h % 2 == 0 && w * 3 == h * 4
+}
+pub(crate) fn photo_still((w, h): (u32, u32)) -> bool {
+    (4000..=crate::meta::CAM_STILL_MAX_WIDTH).contains(&w)
+        && (3000..=crate::meta::CAM_STILL_MAX_HEIGHT).contains(&h)
+        && w % 2 == 0
+        && h % 2 == 0
+        && w * 3 == h * 4
+}
+pub fn logical_photo_capability((p, s): PhotoGeometry) -> Msg {
+    Msg {
+        status: LOGICAL_PHOTO_CAP_V1,
+        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        b: pack_dims(p.0, p.1),
+        c: pack_dims(s.0, s.1),
+        ..Msg::new(Kind::LogicalVideo)
+    }
+}
+pub fn logical_photo_offer(m: &Msg) -> Option<PhotoGeometry> {
+    let pair = (unpack_dims(m.b)?, unpack_dims(m.c)?);
+    (m.kind == Kind::LogicalVideo as u32
+        && m.status == LOGICAL_PHOTO_CAP_V1
+        && m.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && m.d == 0
+        && m.seq == 0
+        && photo_preview(pair.0)
+        && photo_still(pair.1))
+    .then_some(pair)
+}
+
+/// Only a complete four-member calibrated group qualifies. The advertisement is
+/// a requestability contract, not a measurement of delivered frame cadence.
+pub fn logical_video_capability(roles: u32) -> Option<Msg> {
+    if roles != u32::from(LOGICAL_VIDEO_REAR_ROLES) {
+        return None;
+    }
+    let (a, b, c) = LOGICAL_VIDEO_MODE;
+    Some(Msg { status: LOGICAL_VIDEO_CAP_V1, a, b, c, d: roles, ..Msg::new(Kind::LogicalVideo) })
+}
+
+pub fn logical_video_roles(message: &Msg) -> u8 {
+    if message.kind == Kind::LogicalVideo as u32
+        && message.status == LOGICAL_VIDEO_CAP_V1
+        && (message.a, message.b, message.c) == LOGICAL_VIDEO_MODE
+        && message.d == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && message.seq == 0
+    {
+        LOGICAL_VIDEO_REAR_ROLES
+    } else {
+        0
+    }
+}
+
+/// One bit per standard geometry and rate, independent of each physical camera's mode map.
+pub const LOGICAL_VIDEO_ALL_BITS: u16 =
+    (1 << (crate::proto::FIXED_VIDEO_SIZES.len() * crate::proto::FIXED_VIDEO_RATES.len())) - 1;
+pub fn logical_video_mode_bit(width: u32, height: u32, fps: u32) -> Option<u16> {
+    let bit = crate::proto::fixed_video_mode_bit(crate::proto::OC_ROLE_WIDE, width, height, fps)?;
+    u16::try_from(bit).ok()
+}
+
+/// Experimental PRIVATE session capability is a disjoint marker and never augments LGV2 or the
+/// per-physical fixed-video map. Even a valid LPV1 permits an exact attempt, not all-member/FPS proof.
+pub const PRIVATE_VIDEO_CAP_V1: u32 = u32::from_le_bytes(*b"LPV1");
+const PRIVATE_VIDEO_ALL_BITS: u16 = {
+    let mut modes = 0;
+    let mut i = 0;
+    while i < crate::proto::FIXED_VIDEO_SIZES.len() {
+        let (w, h) = crate::proto::FIXED_VIDEO_SIZES[i];
+        let mut j = 0;
+        while j < crate::proto::FIXED_VIDEO_RATES.len() {
+            let fps = crate::proto::FIXED_VIDEO_RATES[j];
+            if crate::backend_hal::private_video::SplitMode::new(w as i32, h as i32, fps as i32).is_some() {
+                modes |= 1 << (i * crate::proto::FIXED_VIDEO_RATES.len() + j);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    modes
+};
+
+fn mode_capability(modes: u16, marker: u32, allowed: u16) -> Option<Msg> {
+    (modes != 0 && modes & !allowed == 0).then_some(Msg {
+        status: marker,
+        a: u32::from(LOGICAL_VIDEO_REAR_ROLES),
+        seq: u64::from(modes),
+        ..Msg::new(Kind::LogicalVideo)
+    })
+}
+
+fn mode_map(message: &Msg, marker: u32, allowed: u16) -> u16 {
+    if message.kind == Kind::LogicalVideo as u32
+        && message.status == marker
+        && message.a == u32::from(LOGICAL_VIDEO_REAR_ROLES)
+        && message.b == 0
+        && message.c == 0
+        && message.d == 0
+        && message.seq & !u64::from(allowed) == 0
+    {
+        message.seq as u16
+    } else {
+        0
+    }
+}
+
+pub fn private_video_capability(modes: u16) -> Option<Msg> {
+    mode_capability(modes, PRIVATE_VIDEO_CAP_V1, PRIVATE_VIDEO_ALL_BITS)
+}
+
+pub fn private_video_mode_map(message: &Msg) -> u16 {
+    mode_map(message, PRIVATE_VIDEO_CAP_V1, PRIVATE_VIDEO_ALL_BITS)
+}
+
+pub fn logical_video_capability_v2(modes: u16) -> Option<Msg> {
+    mode_capability(modes, LOGICAL_VIDEO_CAP_V2, LOGICAL_VIDEO_ALL_BITS)
+}
+
+/// Old helpers advertise only UHD30. Unknown versions or malformed fields never authorize a Start.
+pub fn logical_video_mode_map(message: &Msg) -> u16 {
+    if logical_video_roles(message) == LOGICAL_VIDEO_REAR_ROLES {
+        let (w, h, f) = LOGICAL_VIDEO_MODE;
+        return logical_video_mode_bit(w, h, f).unwrap_or(0);
+    }
+    mode_map(message, LOGICAL_VIDEO_CAP_V2, LOGICAL_VIDEO_ALL_BITS)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -554,5 +776,53 @@ pub fn recv(socket: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<(usize, Opt
             Err(e) => return Err(e),
             Ok(mut got) => return Ok((got.length, got.fds.pop())),
         }
+    }
+}
+
+#[cfg(test)]
+mod highres_tests {
+    use super::*;
+    #[test]
+    fn highres_offer_is_separate_wide_exact_and_bounded() {
+        for mask in 1..=3 {
+            let valid = highres_photo_capability(mask).unwrap();
+            assert_eq!(highres_photo_offer(&valid), Some(mask));
+            assert_eq!(logical_photo_offer(&valid), None);
+            for broken in [
+                Msg { a: LOGICAL_VIDEO_REAR_ROLES as u32, ..valid },
+                Msg { b: pack_dims(1920, 1440), ..valid },
+                Msg { d: 30, ..valid },
+                Msg { c: 4, ..valid },
+            ] {
+                assert_eq!(highres_photo_offer(&broken), None);
+            }
+        }
+        assert_eq!(highres_photo_size_bit((5712, 4284)), Some(1));
+        assert_eq!(highres_photo_size_bit((8160, 6120)), Some(2));
+        assert_eq!(highres_photo_size_bit((8000, 6000)), None);
+        assert!(highres_photo_capability(0).is_none());
+        assert!(highres_photo_capability(4).is_none());
+    }
+    #[test]
+    fn logical24_is_versioned_and_never_widens_50() {
+        let caps = logical_highres_photo_capability();
+        assert!(logical_highres_photo_offer(&caps));
+        assert_eq!(highres_photo_offer(&caps), None);
+        assert!(!logical_highres_photo_offer(&highres_photo_capability(3).unwrap()));
+        for invalid in [Msg { a: 2, ..caps }, Msg { c: 3, ..caps }, Msg { d: 30, ..caps }, Msg { seq: 1000, ..caps }] {
+            assert!(!logical_highres_photo_offer(&invalid));
+        }
+        for (role, zoom) in [(3, 600), (1, 1000), (4, 3000), (5, 5000)] {
+            assert!(highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[0], role, zoom, true));
+            assert_eq!(
+                highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[1], role, zoom, true),
+                role == 1 && zoom == 1000
+            );
+        }
+        assert!(highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[0], 5, 0, false));
+        assert!(!highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[0], 5, 0, true));
+        assert!(!highres_photo_frame_allowed(HIGHRES_PHOTO_SIZES[0], 2, 1000, true));
+        assert!(!highres_photo_zoom_allowed(HIGHRES_PHOTO_SIZES[0], 5001));
+        assert!(!highres_photo_zoom_allowed(HIGHRES_PHOTO_SIZES[0], 599));
     }
 }

@@ -1430,6 +1430,7 @@ dependencies = [
  "oneios-common",
  "oneios-image",
  "plist",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "ureq",

@@ -30,6 +30,10 @@ path = "bin/camctl.rs"
 name = "camera"
 path = "tests/camera.rs"
 
+[[test]]
+name = "logical_link"
+path = "tests/logical_link.rs"
+
 # The Rust mirrors of drivers/camera/oneios_camera_proto.h and oneios_camera_abi.h against the C headers.
 [[test]]
 name = "headers"

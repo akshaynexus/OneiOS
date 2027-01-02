@@ -269,7 +269,7 @@ preemptions per 30 s were missed. In CPU order the first P carried
   at 3×, artwork 2556 and 39-point corners prevent clipping at 120 Hz on
   the 1080×2340 panel. Use deadline pacing, 400/100 ms holds, clamp 320
   and 60 s dwell. Do not apply these to Exynos `m1s` (2D fallback).
-- S26 Ultra `m3q` (YMGPwcca). One UI ceilings, 60 Hz, 5 mm rim on a
+- S26 Ultra `m3q` (YMGPwcca). One UI ceilings, 120 Hz, 5 mm rim on a
   157 mm panel, manual brightness limit 2300 of 12750, audio probe prefill
   and processed YUV. `EVIOCSFF` returned EINVAL, so haptics use Treble.
 - [S23](s23.md), `dm1q`. The SM-S911B hosted port retains 1536 MiB reserve

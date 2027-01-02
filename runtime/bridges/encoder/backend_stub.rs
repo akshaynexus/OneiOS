@@ -625,10 +625,16 @@ impl StubSession {
             self.work.resize(work_cap, 0);
         }
         let work = &mut self.work[..work_cap];
+        // Each complete 16×16 PCM block carries 256 luma + 128 chroma samples.
+        // Skip only candidates whose raw samples alone exceed the coded budget;
+        // all headers and escaping increase that size. This keeps the identical
+        // first fitting stream without encoding several doomed UHD frames in CI.
+        let blocks = u64::from(p.cw / 16) * u64::from(p.ch / 16);
+        let fits = |l: u32, c: u32| blocks * (32 * u64::from(l) + 16 * u64::from(c)) <= cap as u64;
         let size = if self.codec == MEDIA_PIXFMT_HEVC {
-            DEPTHS.iter().find_map(|&(luma, chroma)| hevc_frame(&p, luma, chroma, out, work))
+            DEPTHS.iter().copied().filter(|&(l, c)| fits(l, c)).find_map(|(l, c)| hevc_frame(&p, l, c, out, work))
         } else {
-            h264_frame(&p, true, out, work).or_else(|| h264_frame(&p, false, out, work))
+            fits(8, 8).then(|| h264_frame(&p, true, out, work)).flatten().or_else(|| h264_frame(&p, false, out, work))
         };
         size.ok_or(libc::ENOSPC)
     }
@@ -736,6 +742,40 @@ impl Backend for StubBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_budget_shortcut_preserves_the_first_fitting_access_unit() {
+        let data = (0..34 * 50 * 3 / 2).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let p = Picture { nv12: &data, w: 34, h: 50, cw: 48, ch: 64, chroma_w: 17, chroma_h: 25 };
+        for codec in [MEDIA_PIXFMT_HEVC, crate::proto::MEDIA_PIXFMT_H264] {
+            let mut enc = StubSession {
+                codec,
+                input: crate::proto::MEDIA_PIXFMT_NV12,
+                width: p.w,
+                height: p.h,
+                ring: VecDeque::new(),
+                draining: false,
+                eos_done: false,
+                work: Vec::new(),
+                late: Duration::ZERO,
+            };
+            for cap in [16, 512, 768, 1100, 1600, 2400, 4800, 6400] {
+                let mut original = vec![0; cap];
+                let mut work = vec![0; 16_384];
+                let expected = if codec == MEDIA_PIXFMT_HEVC {
+                    DEPTHS.iter().find_map(|&(l, c)| hevc_frame(&p, l, c, &mut original, &mut work))
+                } else {
+                    h264_frame(&p, true, &mut original, &mut work)
+                        .or_else(|| h264_frame(&p, false, &mut original, &mut work))
+                };
+                let mut actual = vec![0; cap];
+                assert_eq!(enc.encode(&data, &mut actual).ok(), expected);
+                if let Some(n) = expected {
+                    assert_eq!(&actual[..n], &original[..n]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn exp_golomb() {

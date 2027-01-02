@@ -1036,8 +1036,8 @@ pub struct Config {
     pub native_cellular: Option<bool>,
     /// Optional carrier data APN for the S25 host PDN fallback when CommCenter supplies no attach APN.
     pub native_cellular_apn: Option<String>,
-    /// Explicit session opt-in for the SM-S948B native baseband experiment.
-    pub s26_cellular: bool,
+    /// None selects the native bridge automatically on a qualified SM-S948B; false is the recovery opt-out.
+    pub s26_cellular: Option<bool>,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1542,7 +1542,7 @@ impl Config {
             cell_iradio: None,
             native_cellular: None,
             native_cellular_apn: None,
-            s26_cellular: false,
+            s26_cellular: None,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1862,7 +1862,7 @@ impl Config {
                 }
                 self.native_cellular_apn = Some(value.to_owned());
             }
-            "s26-cellular" => self.s26_cellular = flag(value)?,
+            "s26-cellular" => self.s26_cellular = Some(flag(value)?),
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -3451,9 +3451,11 @@ sched_preemption_disable_debug_mode=0 wdt=-1 native-source-storage=1 vgpu-3d=1 d
 /// kernel's own mask without the argument is 0x188 (realtime, UI, above-UI).
 pub const MI_A3_CPUFREQ_CLASSES: &str = "oneios-cpufreq-classes=0x3c8";
 
-fn native_cellular_request(s26_ultra: bool, s26_opt_in: bool, native: Option<bool>) -> Option<bool> {
-    if s26_ultra {
-        Some(s26_opt_in && native != Some(false))
+fn native_cellular_request(s26_ultra: bool, s26: Option<bool>, native: Option<bool>) -> Option<bool> {
+    // Hosted XNU still checks the supported guest build and rebuilt baseband ABI.
+    // Absence is automatic, not a force-enable on an incompatible image.
+    if s26_ultra && native != Some(false) {
+        s26.or(native)
     } else {
         native
     }
@@ -4235,8 +4237,9 @@ impl Config {
             "ikernel-features" => self.ikernel.features.clone(),
             "ikernel-realtime" => on(self.ikernel.realtime),
             "ikernel-hdr" => on(self.ikernel.hdr),
+            "ikernel-camera-private-video" => on(self.ikernel.camera_private_video),
             "native-cellular" => on(self.native_cellular.unwrap_or(false)),
-            "s26-cellular" => on(self.s26_cellular),
+            "s26-cellular" => on(self.s26_cellular.unwrap_or(true)),
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),
             "ikernel-os" => self.ikernel.os.as_str().to_string(),
             "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),

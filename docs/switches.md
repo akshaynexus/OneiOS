@@ -149,7 +149,7 @@ Never grab the return keys.
 | `memory-class` | off, auto, 0, 1, 2, 3, 4, 6, 8, 9, 12, 15, 16 | `off` | Set CoreUI’s `device-perf-memory-class`. `auto` selects the largest tier fitting RAM up to Apple’s class. `ONEIOS_MEMORY_CLASS` wins. See [class IDs](booter-machine.md#device-tree-and-identity) and YumikoHayamato/OneiOS `d851adef`. |
 | `identity-production-fuses` | auto, 0, 1 | `auto` | Gate production identity on the active compatibility kit. `0` keeps development identity. Forcing `1` without the matching kit can strand Setup. |
 | `camera-model` | NAME | `ONEIOSV54AP` | Use 3–15 alphanumerics ending in `AP` for `/product` unique-model. `V54AP` disrupted audio. `OneiOSAP` supported audio but lacked the digits 24B156 CommCenter needs. |
-| `s26-cellular` | 0, 1 | `0` | BlueOutside’s SM-S948B/m3q/SM8850 experiment requires Android 17 exclusive takeover. [Check the build and sync requirements](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). |
+| `s26-cellular` | 0, 1 | `1` | Automatically selects native cellular on the live SM-S948B/m3q/SM8850 match in Android 17 exclusive Takeover. Other devices ignore it. 0 is the recovery opt-out; [build and sync requirements](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra) still apply. |
 | `native-cellular` | 0, 1 | `0` | Catalog default 0 differs from absence. [Eligibility](cellular.md#native-radio-eligibility) depends on the live model, engine and profile. Explicit 0 wins even over `s26-cellular=1`. |
 
 For [production identity](../runtime/xnuhost/src/session/board.rs), auto requires a permitted
@@ -174,6 +174,7 @@ to carrier state with a boot. See [cellular prerequisites and privacy](cellular.
 | `ikernel-features` | LIST | `all on` | Comma-separated `NAME` and `-NAME`, last occurrence wins. Check the [feature list](booter-native.md#idroid-features) for guest and supervisor behavior. |
 | `ikernel-realtime` | 0, 1 | `1` | Allow eligible guest FIFO 1–40 only with kernel throttling. [Return guard](native-supervision.md#full-resources-and-bounded-realtime) uses 50. Zero disables the band. GPU host stays on the fair scheduler. |
 | `ikernel-hdr` | 0, 1 | `0` | Request negotiated BT.2020 PQ or HLG on [compatible DRM connectors](hdr.md). Experimental, host-tested. |
+| `ikernel-camera-private-video` | 0, 1 | `1` (S26 Ultra iOS only) | Automatically discover [S26 Ultra logical rear PRIVATE Video](../runtime/bridges/camera/README.md#s26-ultra-logical-photo-and-video) with matching helper and guest preparation. Exact FHD/UHD 24/30/60 candidates only; `0` is an explicit ordinary-capture opt-out. Other devices are unchanged. |
 | `ikernel-gpu-engine` | reims, nativemetal | `reims` | Use Reims by default. [NativeMetal](gpu-native.md) is an explicit native choice on supported Adreno devices. Hosted release selection is separate. |
 
 Gunyah requires explicit engine selection. Stage preflight can load a module and reserve RAM.
