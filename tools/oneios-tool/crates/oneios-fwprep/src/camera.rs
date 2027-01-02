@@ -1232,7 +1232,7 @@ pub fn s26_photo_profile_current(source: &[u8], allow_hires: bool) -> bool {
     let Some(root) = profile.as_dictionary() else { return false };
     let mask = match root.get(photo::HIRES_KEY) {
         None => 0,
-        Some(value) if allow_hires => match (1..=3).find(|&m| *value == photo::hires_sizes(m)) {
+        Some(value) if allow_hires => match [1, 3].into_iter().find(|&m| *value == photo::hires_sizes(m)) {
             Some(m) => m,
             None => return false,
         },
@@ -1266,7 +1266,7 @@ pub fn s26_photo_profile_current(source: &[u8], allow_hires: bool) -> bool {
             }
             seen |= bit;
         }
-        if !photo::hires_device_current(d, local) {
+        if !photo::hires_device_current(d, mask) {
             return false;
         }
     }
@@ -1491,7 +1491,7 @@ pub fn configure_camera_profile_with_photo_hires(
     let photo_hires = if s26_ultra
         && complete_rear
         && bounded_s26
-        && matches!(photo_hires, 1..=3)
+        && matches!(photo_hires, 1 | 3)
         && photo::REAR_NAMES[..3]
             .iter()
             .all(|name| lenses.get(*name).is_some_and(|lens| (lens.width, lens.height) == (4000, 3000)))
@@ -1917,7 +1917,7 @@ pub fn configure_camera_profile_with_photo_hires(
                 ),
             );
             photo::describe_processed_still(&mut device, bounded_s26);
-            photo::describe_hires(&mut device, photo::local_mask(&raw_name, photo_hires));
+            photo::describe_hires(&mut device, photo_hires);
             active.push(PlistValue::Dictionary(device));
             continue;
         }
@@ -2038,7 +2038,7 @@ pub fn configure_camera_profile_with_photo_hires(
             device.remove("iDroidTele5LensProperties");
         }
         photo::describe_processed_still(&mut device, bounded_s26);
-        photo::describe_hires(&mut device, photo::local_mask(&name, photo_hires));
+        photo::describe_hires(&mut device, photo_hires);
         active.push(PlistValue::Dictionary(device));
     }
     if active.is_empty() || matched.len() != lenses.len() {
@@ -2611,12 +2611,41 @@ pub(super) mod tests {
                     if wrong == 3 {
                         fig.insert("Photo24".into(), fig["4000x3000"].clone());
                     } else {
-                        fig.get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap().remove(if wrong == 4 {
-                            photo::DEFAULT_HIRES_KEY
+                        let (row, key) = if wrong == 4 {
+                            ("4000x3000", photo::DEFAULT_HIRES_KEY)
                         } else {
-                            photo::NATIVE_48_KEY
-                        });
+                            (photo::NATIVE_48_ROW, photo::NATIVE_48_KEY)
+                        };
+                        fig.get_mut(row).unwrap().as_dictionary_mut().unwrap().remove(key);
                     }
+                }
+            }
+            assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(stale)).unwrap(), true));
+        }
+        for wrong in 0..4 {
+            let mut stale=unmarshal(&high).unwrap().into_dictionary().unwrap();
+            let devices=stale.get_mut("AVCaptureDevices").unwrap().as_array_mut().unwrap();
+            let name=if wrong==3 {"Back Ultra Wide Camera"} else {"Back Camera"};
+            let ms=devices.iter_mut().find_map(|v| v.as_dictionary_mut().filter(|d| d["uniqueName"].as_string()==Some(name)))
+                .unwrap().get_mut("MultiStream").unwrap().as_dictionary_mut().unwrap();
+            match wrong {
+                0 => {
+                    ms.get_mut("AVCaptureDeviceFormats").unwrap().as_dictionary_mut().unwrap()
+                        .get_mut("4000x3000").unwrap().as_dictionary_mut().unwrap().insert(
+                            "HighResStillImageDimensions".into(), PlistValue::Array(vec![photo::default_hires_size(),photo::native_48_size()]));
+                }
+                1 => {
+                    let f=ms.get_mut("AVCaptureDeviceFormats").unwrap().as_dictionary_mut().unwrap();
+                    f.get_mut(photo::NATIVE_48_ROW).unwrap().as_dictionary_mut().unwrap().insert(
+                        "HighResStillImageDimensions".into(), PlistValue::Array(vec![dict([("Width",int(4000)),("Height",int(3000))]),photo::native_48_size()]));
+                }
+                2 => {
+                    ms.get_mut("AVCaptureSessionPresets").unwrap().as_dictionary_mut().unwrap()
+                        .insert("AVCaptureSessionPresetHigh".into(),dict([("DeviceFormat", s(photo::NATIVE_48_ROW))]));
+                }
+                _ => {
+                    let f=ms.get_mut("FigCaptureStreamFormats").unwrap().as_dictionary_mut().unwrap();
+                    f.remove(photo::NATIVE_48_ROW);
                 }
             }
             assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(stale)).unwrap(), true));
@@ -2630,14 +2659,11 @@ pub(super) mod tests {
             .insert("UltraHighResolutionZeroShutterLagSupported".into(), b(true));
         assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(unsafe_flags)).unwrap(), true));
         assert!(s26_photo_profile_current(&plain, false));
-        for mask in [1, 2] {
-            let subset = generate(&source, "SM-S948B", mask);
-            assert!(s26_photo_profile_current(&subset, true));
-            assert_eq!(
-                unmarshal(&subset).unwrap().as_dictionary().unwrap()[photo::HIRES_KEY],
-                photo::hires_sizes(mask)
-            );
-        }
+        let subset = generate(&source, "SM-S948B", 1);
+        assert!(s26_photo_profile_current(&subset, true));
+        assert_eq!(unmarshal(&subset).unwrap().as_dictionary().unwrap()[photo::HIRES_KEY], photo::hires_sizes(1));
+        // A 48-only qualification is not a complete logical Photo graph.
+        assert_eq!(generate(&source, "SM-S948B", 2), plain);
         let mut stale = unmarshal(&high).unwrap().into_dictionary().unwrap();
         stale.remove(photo::HIRES_KEY);
         assert!(!s26_photo_profile_current(&marshal_binary(&PlistValue::Dictionary(stale.clone())).unwrap(), true));
@@ -2703,10 +2729,22 @@ pub(super) mod tests {
             let stream = fig["4000x3000"].as_dictionary().unwrap();
             assert_eq!(stream["SensorWidth"], int(4000));
             assert_eq!(stream["SensorHeight"], int(3000));
+            assert!(!stream.contains_key(photo::NATIVE_48_KEY));
             if wide || triple {
-                assert_eq!(stream[photo::NATIVE_48_KEY], photo::native_48_size());
+                let native = fig[photo::NATIVE_48_ROW].as_dictionary().unwrap();
+                assert_eq!(native[photo::NATIVE_48_KEY], photo::native_48_size());
+                assert_eq!(native["SensorWidth"], int(8064));
+                assert_eq!(native["SensorHeight"], int(6048));
+                let av = formats[photo::NATIVE_48_ROW].as_dictionary().unwrap();
+                assert_eq!(av["CaptureStreamFormat"], s(photo::NATIVE_48_ROW));
+                assert_eq!(av["HighResStillImageDimensions"], PlistValue::Array(vec![photo::native_48_size()]));
             } else {
-                assert!(!stream.contains_key(photo::NATIVE_48_KEY));
+                assert!(!formats.contains_key(photo::NATIVE_48_ROW));
+                if rear {
+                    assert_eq!(fig[photo::NATIVE_48_ROW].as_dictionary().unwrap()["iDroidStandbyPhoto48"], b(true));
+                } else {
+                    assert!(!fig.contains_key(photo::NATIVE_48_ROW));
+                }
             }
             if rear {
                 assert_eq!(stream[photo::DEFAULT_HIRES_KEY], photo::default_hires_size());

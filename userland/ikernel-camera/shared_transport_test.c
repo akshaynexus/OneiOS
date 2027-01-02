@@ -307,6 +307,20 @@ int main(void) {
   assert(oneios_photo48_rebind_blocked(true,true,false,0,false));
   assert(!oneios_photo48_rebind_blocked(true,true,false,1,false));
   assert(!oneios_photo48_rebind_blocked(true,true,true,2,true));
+  // An exact pool for another row may arrive before FormatIndex. It must
+  // never authorize an arena change or an old-geometry shutter.
+  assert(oneios_highres_pending_format(false,2,3,0,false,true,1000)==1);
+  assert(oneios_highres_pending_format(true,1,3,0,false,true,1000)==1);
+  assert(oneios_highres_pending_format(false,1,3,0,false,true,1000)==0);
+  assert(oneios_highres_pending_format(true,2,3,0,false,true,1000)==0);
+  assert(oneios_highres_pending_format(false,0,3,0,false,true,1000)==0);
+  assert(oneios_highres_pending_format(false,2,1,0,false,true,1000)==-1);
+  assert(oneios_highres_pending_format(false,2,3,0,false,true,1100)==-1);
+  assert(oneios_highres_pending_format(false,2,3,0,false,false,1000)==-1);
+  assert(oneios_highres_pending_format(false,2,3,1,false,true,1000)==-1);
+  assert(oneios_highres_pending_format(true,1,3,0,true,true,1000)==-1);
+  assert(!oneios_highres_shutter_geometry_ready(1,true,8064,6048));
+  assert(!oneios_highres_shutter_geometry_ready(2,true,5712,4284));
   assert(oneios_highres_rebind(1,false,2,3,0,false,true,1000)==1);
   assert(oneios_highres_rebind(2,false,1,3,0,false,true,1000)==1);
   assert(oneios_highres_rebind(1,false,1,3,0,false,true,1000)==0);

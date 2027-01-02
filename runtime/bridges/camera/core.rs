@@ -2432,39 +2432,45 @@ mod tests {
             assert_eq!(obs.lock().unwrap().initial.last().unwrap().4, initial);
             assert_eq!(core.still_size(), Some((size.0 as i32, size.1 as i32)));
             assert!(core.logical_photo_running());
-            if size == crate::msg::HIGHRES_PHOTO_SIZES[0] {
-                let (w, h) = (size.0 as usize, size.1 as usize);
-                let y = vec![42; w * h];
-                let uv = vec![128; w * h / 2];
-                let picture = Yuv {
-                    width: w,
-                    height: h,
-                    y_stride: w,
-                    c_stride: w,
-                    c_step: 2,
-                    y: &y,
-                    cb: &uv[..uv.len() - 1],
-                    cr: &uv[1..],
-                };
-                let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
-                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Front as u32, 3000);
-                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Tele3 as u32, 0);
-                assert_eq!(reader.newest_still(), 0);
-                core.stream.still_with_zoom(&picture, 123, 0, 7, Role::Tele3 as u32, 3000);
-                let mut out = vec![0; w * h * 3 / 2];
-                let mut frame = OcFrame::default();
-                let mut last = 0;
-                assert_eq!(
-                    reader.read_still_for_role_with_zoom(&mut last, Some(Role::Tele3 as u32), &mut frame, &mut out),
-                    Ok(3000)
-                );
-                assert_eq!(
-                    (frame.width, frame.height, frame.bytes, frame.still_tag(), frame.timestamp_ns),
-                    (size.0, size.1, out.len() as u32, 7, 123)
-                );
-                assert_eq!((&out[..w * h], &out[w * h..]), (&y[..], &uv[..]));
-                assert_eq!(reader.newest(), 0);
+            let role = if size == crate::msg::HIGHRES_PHOTO_SIZES[0] { Role::Tele3 } else { Role::Wide };
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let y = vec![42; w * h];
+            let uv = vec![128; w * h / 2];
+            let picture = Yuv {
+                width: w,
+                height: h,
+                y_stride: w,
+                c_stride: w,
+                c_step: 2,
+                y: &y,
+                cb: &uv[..uv.len() - 1],
+                cr: &uv[1..],
+            };
+            let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
+            let mut last = reader.newest_still();
+            let wrong_role = if role == Role::Wide { Role::Tele3 } else { Role::Front };
+            core.stream.still_with_zoom(&picture, 123, 0, 7, wrong_role as u32, initial);
+            core.stream.still_with_zoom(&picture, 123, 0, 7, role as u32, 0);
+            if role == Role::Wide {
+                // A valid default Photo24 frame must never be accepted by a fresh source50 session.
+                let smaller = Yuv { width: 5712, height: 4284, ..picture };
+                core.stream.still_with_zoom(&smaller, 123, 0, 7, role as u32, initial);
+                core.stream.still_with_zoom(&picture, 123, 0, 7, role as u32, 3000);
             }
+            assert_eq!(reader.newest_still(), last);
+            core.stream.still_with_zoom(&picture, 123, 0, 7, role as u32, initial);
+            let mut out = vec![0; w * h * 3 / 2];
+            let mut frame = OcFrame::default();
+            assert_eq!(
+                reader.read_still_for_role_with_zoom(&mut last, Some(role as u32), &mut frame, &mut out),
+                Ok(initial)
+            );
+            assert_eq!(
+                (frame.width, frame.height, frame.bytes, frame.still_tag(), frame.timestamp_ns),
+                (size.0, size.1, out.len() as u32, 7, 123)
+            );
+            assert_eq!((&out[..w * h], &out[w * h..]), (&y[..], &uv[..]));
+            assert_eq!(reader.newest(), 0);
         }
 
         assert_eq!(obs.lock().unwrap().opens[n..], ["logical-rear"; 5]);

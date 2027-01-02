@@ -39,7 +39,7 @@ const PREVIOUS_S26_ZOOM_PROFILES: [&str; 14] = [
 ];
 const CAMERA_PHOTO_HIRES_STAMP: &str = ":camera-photo-hires=v2=";
 const CAMERA_PHOTO_CANONICAL_PROVIDER: &[u8] = b"oneios-camera-photo-canonical-v1";
-const CAMERA_PHOTO_NATIVE48_PROVIDER: &[u8] = b"oneios-camera-photo-native48-v1";
+const CAMERA_PHOTO_NATIVE48_PROVIDER: &[u8] = b"oneios-camera-photo-native48-v2";
 const CAMERA_PROVIDER: &str = "System/Library/MediaCapture/ISP.mediacapture";
 const CAMERA_STRICT_HOST: &[u8] = b"S26U requires strict shared NV12 startup";
 const CAMERA_STRICT_PROVIDER: &[u8] = b"oneios-camera-strict-nv12-start-v1";
@@ -1900,6 +1900,12 @@ mod tests {
         assert!(photo_hires_peer_digest(&runtime, &sums()).unwrap_err().to_string().contains("rebuild"));
         let canonical = [marker, CAMERA_PHOTO_CANONICAL_PROVIDER].concat();
         member(&runtime, &provider, &canonical);
+        attest(&stage, &peers);
+        assert!(photo_hires_peer_digest(&runtime, &sums()).unwrap_err().to_string().contains("native 48MP"));
+        // An old signed provider advertised both sizes in the 24MP row. Its
+        // valid manifest does not establish compatibility with the new graph.
+        let legacy48 = [marker, CAMERA_PHOTO_CANONICAL_PROVIDER, b"oneios-camera-photo-native48-v1"].concat();
+        member(&runtime, &provider, &legacy48);
         attest(&stage, &peers);
         assert!(photo_hires_peer_digest(&runtime, &sums()).unwrap_err().to_string().contains("native 48MP"));
         let native48 = [marker, CAMERA_PHOTO_CANONICAL_PROVIDER, CAMERA_PHOTO_NATIVE48_PROVIDER].concat();

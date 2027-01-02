@@ -152,6 +152,16 @@ static size_t oneios_request_highres_photo(uint8_t *opts, size_t n, size_t cap, 
 static bool oneios_highres_capture_ready(unsigned pending, bool delivering) {
   return !pending && !delivering;
 }
+// Fig may install the next row's exact pool before it selects FormatIndex.
+// Accept it as a pending binding, never as permission to change the active
+// transport. The old source's shutter stays closed on geometry mismatch.
+static int oneios_highres_pending_format(bool selected48, uint8_t next, uint8_t mask,
+                                         unsigned pending, bool delivering, bool wide, uint16_t milli) {
+  if (!next || next==(selected48?2:1)) return 0;
+  if (next>2 || !(mask & (1u<<(next-1))) || !oneios_highres_capture_ready(pending,delivering) ||
+      (next==2 && (!wide || milli!=1000))) return -1;
+  return 1;
+}
 // Only a bound, qualified change of highres mode may replace the immutable arena.
 // 0: no change, 1: restart, -1: refuse while busy or outside Wide1x for 48MP.
 static int oneios_highres_rebind(uint8_t current, bool fallback12, uint8_t next, uint8_t mask,
