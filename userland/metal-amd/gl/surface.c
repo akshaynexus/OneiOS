@@ -288,8 +288,13 @@ surf_write_back(struct ngl_surf *e)
 		uint8_t *dst = IOSurfaceGetBaseAddress(e->surface);
 		size_t row = IOSurfaceGetBytesPerRow(e->surface), bytes = (size_t)e->w * e->texel;
 		if (dst != NULL) {
-			for (uint32_t y = 0; y < e->h; y++) {
-				memcpy(dst + (size_t)(e->invert ? e->h - 1 - y : y) * row, src + (size_t)y * t->stride, bytes);
+			/* Most 20F66 BGRA drawables are tightly packed: one memcpy avoids a per-row call/branch on every frame. */
+			if (!e->invert && row == bytes && (size_t)t->stride == bytes) {
+				memcpy(dst, src, bytes * e->h);
+			} else {
+				for (uint32_t y = 0; y < e->h; y++) {
+					memcpy(dst + (size_t)(e->invert ? e->h - 1 - y : y) * row, src + (size_t)y * t->stride, bytes);
+				}
 			}
 			ok = true;
 			stats.write_backs++;

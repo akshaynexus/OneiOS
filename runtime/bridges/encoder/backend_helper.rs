@@ -219,7 +219,10 @@ impl Shared {
         let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(segments.len());
         let mut logical = 0u64;
         for segment in &segments {
-            if segment.fd < 0 || segment.size == 0 || segment.offset % 4096 != 0 || segment.size % 4096 != 0 { return Err(libc::EINVAL); }
+            let page = xh_core::sys::page_size();
+            if page == 0 || segment.fd < 0 || segment.size == 0 || segment.offset % page != 0 || segment.size % page != 0 {
+                return Err(libc::EINVAL);
+            }
             let next = logical.checked_add(segment.size).ok_or(libc::EOVERFLOW)?;
             payload.extend_from_slice(&PoolSegment { fd_offset: segment.offset, pool_offset: logical, bytes: segment.size }.encode());
             // SAFETY: xnuhost owns each RAM descriptor for the helper's lifetime.
