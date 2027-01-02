@@ -86,10 +86,13 @@ pub fn info(path: &str) -> Result<Metadata> {
     read_metadata(&f, size)
 }
 
+/// Hostname/port resolver hook for FCS key fetches.
+pub type FcsResolveFn = dyn Fn(&str, &str, u16) -> std::io::Result<Vec<SocketAddr>> + Sync;
+
 /// How the key service is asked: the resolver of each try (`fcsDialContext` in Go: "tcp", "tcp4", "tcp") and the
 /// wait before the last try (`fcsRetryDelay`). Tests replace both.
 pub struct FcsDial<'a> {
-    pub resolve: &'a (dyn Fn(&str, &str, u16) -> std::io::Result<Vec<SocketAddr>> + Sync),
+    pub resolve: &'a FcsResolveFn,
     pub retry_delay: Duration,
 }
 
@@ -104,7 +107,7 @@ pub const DEFAULT_DIAL: FcsDial<'static> =
 
 struct Resolver<'a> {
     network: &'static str,
-    resolve: &'a (dyn Fn(&str, &str, u16) -> std::io::Result<Vec<SocketAddr>> + Sync),
+    resolve: &'a FcsResolveFn,
 }
 
 impl ureq::Resolver for Resolver<'static> {

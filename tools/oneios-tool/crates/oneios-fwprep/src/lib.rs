@@ -10,6 +10,7 @@ pub mod plistx;
 pub mod readat;
 pub mod util;
 
+pub mod audio;
 pub mod cache;
 pub mod camera;
 pub mod camera_inventory;
@@ -23,6 +24,7 @@ pub mod localfd;
 pub mod localipsw;
 pub mod macnet;
 pub mod macos;
+pub mod perms;
 pub mod registry;
 pub mod registry_migrate;
 pub mod wifi;
@@ -31,15 +33,17 @@ pub use util::{Error, Result};
 
 /// Exact usage banner from `tools/fwprep/main.go`.
 pub const USAGE: &str = "\
-usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
+usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL] [-version V] [-ldar] [-nopauth] [-nolse2]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
+       fwprep mac-password -root DIR
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
+       fwprep repair-perms -root DIR
        fwprep job -root DIR [-island-fill yes|no]
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no|auto]
        fwprep wifi -root DIR [-remove]";
@@ -53,10 +57,12 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         "install" => install::install(rest),
         "ls" => image::ls(rest),
         "extract" => image::extract_cmd(rest),
+        "mac-password" => macos::mac_password_cmd(rest),
         "cache" => cache::cache_cmd(rest),
         "camera" => camera::camera_cmd(rest),
         "registry" => registry::registry_cmd(rest),
         "data" => data::data_cmd(rest),
+        "repair-perms" => perms::repair_perms_cmd(rest),
         "decrypt" => image::decrypt_cmd(rest),
         "job" => launchd::job_cmd(rest),
         "locale" => locale::locale_cmd(rest),
@@ -105,7 +111,20 @@ mod tests {
         assert_eq!(run(&[]), 2);
         assert_eq!(run(&svec(&["unknown"])), 2);
 
-        for cmd in ["install", "ls", "extract", "cache", "registry", "data", "decrypt", "job", "locale", "wifi"] {
+        for cmd in [
+            "install",
+            "ls",
+            "extract",
+            "mac-password",
+            "cache",
+            "registry",
+            "data",
+            "repair-perms",
+            "decrypt",
+            "job",
+            "locale",
+            "wifi",
+        ] {
             assert!(matches!(dispatch(&svec(&[cmd])), Err(Error::Usage)), "expected Error::Usage for bare `{cmd}`");
         }
         assert!(matches!(dispatch(&svec(&["camera"])), Err(Error::Msg(_))));

@@ -14,9 +14,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 mod oneios_daemons;
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v35\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v34\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v35-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v36\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v35\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v36-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -95,7 +95,11 @@ const SEARCHPARTYD: &str = "com.apple.icloud.searchpartyd";
 const CLOUDPAIRD: &str = "com.apple.cloudpaird";
 // Fitness waits for its first availability query to com.apple.seymour before drawing the home screen.
 const FITCORE: &str = "com.apple.fitcore";
+// ReportCrashService hands finished .ips crash reports over XPC to osanalyticshelper (iDroid #5430).
+const OSANALYTICS_HELPER: &str = "com.apple.osanalytics.osanalyticshelper";
 const RESTORE_ONCE: &[&str] = &[
+    OSANALYTICS_HELPER,
+    STATUSKIT,
     FITCORE,
     "com.apple.deviceconfigurationd",
     "com.apple.DeviceConfigurationAgent",
@@ -153,7 +157,7 @@ const STOREFRONT: &[&str] = &[
 ];
 
 fn native_on_demand_services() -> Vec<&'static str> {
-    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, HEALTHD, PASSD, FINANCED]
+    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, HEALTHD, PASSD, FINANCED, CALLSERVICESD]
         .into_iter()
         // Repair missing definitions only. Keep any deliberate disable and
         // every locally customized service, including avconferenced.
@@ -169,8 +173,8 @@ const CALLSERVICESD: &str = "com.apple.telephonyutilities.callservicesd";
 const IMAGENT: &str = "com.apple.imagent";
 const STATUSKIT: &str = "com.apple.StatusKitAgent";
 const CMFSYNC: &str = "com.apple.cmfsyncagent";
-const CELLULAR_DISABLED_LABELS: &[&str] =
-    &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD, IMAGENT, STATUSKIT, CMFSYNC];
+const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER, IMAGENT, CMFSYNC];
+const SCREEN_TIME_USAGE_LABELS: &[&str] = &["com.apple.contextstored", "com.apple.UsageTrackingAgent"];
 
 // Crash-looping SEP/APFS daemons, Apple Intelligence daemons (no Apple Neural Engine on Android),
 // and auxiliary symptomsd telemetry helpers (core com.apple.symptomsd remains on demand for Storefront).
@@ -253,7 +257,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.DumpBasebandCrash",
     "com.apple.terminusd",
     // Pure telemetry, analytics, and diagnostic uploaders.
-    "com.apple.osanalytics.osanalyticshelper",
     "com.apple.osanalytics.osanalyticshelper.agent",
     "com.apple.analyticsagent",
     "com.apple.audioanalyticsd",
@@ -301,11 +304,9 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     // Cellular / Telephony / FaceTime / iMessage / Voicemail.
     COMMCENTER,
     COMMCENTER_MOBILE_HELPER,
-    CALLSERVICESD,
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
     IMAGENT,
-    STATUSKIT,
     "com.apple.sociallayerd",
     CMFSYNC,
     // iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
@@ -364,6 +365,12 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
 // from LaunchAppIntent: nilError", three rounds of every Control widget at each boot
 // (issues #703, #959). Both start only when asked for.
 pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
+    // CallKit brokers third-party VoIP calls here independently of the cellular modem (iDroid #5746).
+    CALLSERVICESD,
+    // Messages looks up com.apple.StatusKit.subscribe when opening a conversation (iDroid #5913).
+    STATUSKIT,
+    // ReportCrashService writes .ips corpse crash reports via osanalyticshelper (iDroid #5430).
+    OSANALYTICS_HELPER,
     // PosterBoard waits for com.apple.proactive.FaceSuggestions.xpc in Add New Wallpaper.
     DUETEXPERTD,
     // DuetExpertCenterAsset requests its data vault through MobileAsset before serving suggestions.
@@ -451,8 +458,19 @@ const WATCH_OWN_LABELS: &[&str] = &[
     "com.apple.watchpresenced",
 ];
 
-const WATCH_DISABLED_LABELS: &[&str] =
-    &["com.apple.healthlited", "com.apple.locationd", DUETEXPERTD, MOBILEASSETD, WIFIP2PD, PASSD, FINANCED, FAIRPLAYD];
+const WATCH_DISABLED_LABELS: &[&str] = &[
+    CALLSERVICESD,
+    OSANALYTICS_HELPER,
+    STATUSKIT,
+    "com.apple.healthlited",
+    "com.apple.locationd",
+    DUETEXPERTD,
+    MOBILEASSETD,
+    WIFIP2PD,
+    PASSD,
+    FINANCED,
+    FAIRPLAYD,
+];
 
 pub(crate) const LAUNCHD_DISABLED_APP_EXTENSIONS: &[&str] = &[];
 
@@ -498,6 +516,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v35-noapp\n"
+                        | b"p1-2-v34\n"
                         | b"p1-2-v34-noapp\n"
                         | b"p1-2-v33\n"
                         | b"p1-2-v33-noapp\n"
@@ -725,6 +745,16 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
             if let Some(existing) = jobs.get_mut(&key) {
                 if let Some(current) = existing.as_dictionary_mut() {
                     changed |= store_events::restore(current, spec);
+                    if label == CALLSERVICESD && native_cellular {
+                        // Native cellular restores the full stock callservicesd MachServices
+                        // if a prior non-cellular prune narrowed them to CallKit only.
+                        if let Some(stock_svcs) = spec.get("MachServices") {
+                            if current.get("MachServices") != Some(stock_svcs) {
+                                current.insert("MachServices".into(), stock_svcs.clone());
+                                changed = true;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -732,9 +762,11 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
                 RESTORE_ONCE.iter().chain(STOREFRONT).chain(SIRI_SERVICES).copied().find(|&old| old == label);
             // Leave the radio's normal boot triggers intact. CallKit only needs
             // the stock Mach listeners when a client asks for a call service.
-            if on_demand.contains(&label)
+            if label == CALLSERVICESD {
+                make_on_demand_for_callservices(spec, false, native_cellular);
+                overrides.push(CALLSERVICESD);
+            } else if on_demand.contains(&label)
                 || store_events::has_rules(label)
-                || (native_cellular && label == CALLSERVICESD)
                 || (app_cryptex && is_app_cryptex_job && !LAUNCHD_DISABLED_LABELS.contains(&label))
             {
                 make_on_demand(spec, false);
@@ -774,12 +806,32 @@ fn remove_legacy_cell_data_job(cache: &Path) -> Result<()> {
 }
 
 fn make_on_demand(job: &mut Dictionary, watch: bool) {
+    make_on_demand_for_callservices(job, watch, false);
+}
+
+fn make_on_demand_for_callservices(job: &mut Dictionary, watch: bool, keep_all_call_services: bool) {
     job.remove("RunAtLoad");
     job.remove("KeepAlive");
-    if job.get("Label").and_then(Value::as_string) == Some("com.apple.symptomsd") {
+    let (is_symptomsd, is_callservicesd, is_fitcore) = match job.get("Label").and_then(Value::as_string) {
+        Some("com.apple.symptomsd") => (true, false, false),
+        Some(CALLSERVICESD) => (false, true, false),
+        Some(FITCORE) => (false, false, true),
+        _ => (false, false, false),
+    };
+    if is_symptomsd {
         job.remove("WatchPaths");
     }
-    if job.get("Label").and_then(Value::as_string) == Some(FITCORE) {
+    if is_callservicesd && !keep_all_call_services {
+        // CXCallController and CXProvider need just these two endpoints.
+        // Advertising the whole job also starts callservicesd on an idle
+        // iPhone boot, before an app has asked for CallKit (iDroid #5746).
+        if let Some(services) = job.get_mut("MachServices").and_then(Value::as_dictionary_mut) {
+            services.retain(|name, _| {
+                matches!(name.as_str(), "com.apple.callkit.callcontrollerhost" | "com.apple.callkit.callsourcehost")
+            });
+        }
+    }
+    if is_fitcore {
         // Registration with apsd would wake FitCore at every boot after the first use.
         if let Some(services) = job.get_mut("MachServices").and_then(Value::as_dictionary_mut) {
             services.remove("com.apple.aps.seymour");
@@ -1015,6 +1067,99 @@ fn own_jobs(root: &Path, daemons: &mut Dictionary) -> bool {
     changed
 }
 
+/// Reports whether `root` is an iPhone root (absent identity defaults to iPhone14,7;
+/// present identity must carry `machine=iPhone*`).
+pub fn phone_root(root: &Path) -> bool {
+    if !matches!(product_name(root).as_str(), "" | "iPhone OS" | "iOS") {
+        return false;
+    }
+    match read_file(root.join(crate::registry::REGISTRY_DIR).join(crate::identity::IDENTITY_FILE)) {
+        Err(err) if err.is_not_exist() => true,
+        Err(_) => false,
+        Ok(raw) => String::from_utf8_lossy(&raw)
+            .lines()
+            .find_map(|line| line.strip_prefix("machine="))
+            .is_some_and(|model| model.starts_with("iPhone")),
+    }
+}
+
+/// Screen Time (iDroid #5227) needs foreground intervals from `contextstored` and
+/// `UsageTrackingAgent` alongside `coreduetd`. Respect an explicit opt-out
+/// (`ScreenTimeEnabled == false`) on the next boot; new roots have no plist yet.
+pub fn screen_time_usage_enabled(root: &Path) -> bool {
+    if !matches!(product_name(root).as_str(), "iPhone OS" | "iOS") {
+        return false;
+    }
+    let path = root.join("private/var/mobile/Library/Preferences/com.apple.ScreenTimeAgent.plist");
+    let raw = match read_file(&path) {
+        Ok(raw) => raw,
+        Err(err) => return err.is_not_exist(),
+    };
+    let Ok(val) = unmarshal(&raw) else {
+        return false;
+    };
+    let Some(prefs) = val.as_dictionary() else {
+        return false;
+    };
+    prefs.get("ScreenTimeEnabled").and_then(Value::as_boolean) != Some(false)
+}
+
+fn sync_optional_usage_jobs(root: &Path, enable: bool) -> Result<()> {
+    let xpc = root.join("System/Library/xpc");
+    let cache = xpc.join("launchd.plist");
+    let original = xpc.join("launchd.plist.orig");
+    let raw = match read_file(&cache) {
+        Ok(raw) => raw,
+        Err(err) if err.is_not_exist() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut doc = parse_launchd_doc(&raw)?;
+    let jobs = doc
+        .get_mut("LaunchDaemons")
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| errorf!("launchd.plist has no LaunchDaemons"))?;
+    let mut changed = false;
+    if !enable {
+        let before = jobs.len();
+        jobs.retain(|_, val| {
+            let label = val.as_dictionary().and_then(|j| j.get("Label")).and_then(Value::as_string).unwrap_or("");
+            !SCREEN_TIME_USAGE_LABELS.contains(&label)
+        });
+        changed = jobs.len() != before;
+    } else {
+        let have_all = SCREEN_TIME_USAGE_LABELS.iter().all(|&want| {
+            jobs.values()
+                .any(|v| v.as_dictionary().and_then(|j| j.get("Label")).and_then(Value::as_string) == Some(want))
+        });
+        if !have_all {
+            let raw_orig = match read_file(&original) {
+                Ok(raw) => raw,
+                Err(err) if err.is_not_exist() => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let mut stock = parse_launchd_doc(&raw_orig)?;
+            let stock_jobs = stock
+                .remove("LaunchDaemons")
+                .and_then(Value::into_dictionary)
+                .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?;
+            for (key, mut job) in stock_jobs {
+                let Some(spec) = job.as_dictionary_mut() else { continue };
+                let Some(label) = spec.get("Label").and_then(Value::as_string) else { continue };
+                if !SCREEN_TIME_USAGE_LABELS.contains(&label) || jobs.contains_key(&key) {
+                    continue;
+                }
+                make_on_demand(spec, false);
+                jobs.insert(key, job);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        write_launchd_doc(&cache, doc)?;
+    }
+    Ok(())
+}
+
 pub fn job_cmd(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("job");
     flags.string("root", "", "the root");
@@ -1033,8 +1178,11 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
     // macOS has its own offline launchd pruning (prune_mac_launchd) and no iOS guest daemons,
     // so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, our Mac guest
     // jobs (after cache repairs, which may re-prune launchd from .orig), display override,
-    // Ethernet IPv4/DNS, login background/hint, setuid modes, and default wallpaper.
+    // Ethernet IPv4/DNS, login background/hint, developer/admin groups, setuid modes, and wallpaper.
     if is_mac(root) {
+        if let Err(err) = crate::macos::ensure_mac_applications_links(root) {
+            eprintln!("fwprep: cannot link macOS Applications: {err}");
+        }
         crate::macos::refresh_mac_launchd(root)?;
         crate::cache::refresh_mac_cache_patches(root)?;
         crate::macos::ensure_mac_guest_jobs(root)?;
@@ -1045,13 +1193,22 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
         if let Err(err) = crate::macos::enable_mac_apps(root) {
             eprintln!("fwprep: cannot enable macOS Apps: {err}");
         }
+        if let Err(err) = crate::macos::refresh_mac_dock_defaults(root) {
+            eprintln!("fwprep: cannot refresh macOS Dock defaults: {err}");
+        }
         if let Err(err) = crate::macnet::sync_mac_ethernet(root) {
             eprintln!("fwprep: cannot set macOS's Ethernet address: {err}");
         }
         if let Err(err) = crate::macos::refresh_mac_click_to_show_desktop(root) {
             eprintln!("fwprep: cannot turn off click to show the desktop: {err}");
         }
+        if let Err(err) = crate::macos::remove_mac_restore_log(root) {
+            eprintln!("fwprep: cannot remove the system updates' log: {err}");
+        }
         crate::macos::prefer_mac_login_jpeg(root)?;
+        crate::macos::refresh_mac_darwin_shadow_hash(root)?;
+        crate::macos::refresh_mac_admin_group(root)?;
+        crate::macos::refresh_mac_developer_group(root)?;
         crate::macos::refresh_mac_login_hint(root)?;
         crate::macos::refresh_mac_setuid_modes(root)?;
         return crate::macos::refresh_mac_default_wallpaper(root);
@@ -1062,14 +1219,37 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
             eprintln!("fwprep: cannot set Dynamic Island fill: {err}");
         }
     }
-    crate::data::disable_daemons(&root.join("private/var/db/com.apple.xpc.launchd"), watch)?;
+    if !watch && phone_root(root) {
+        let (res, err) = crate::perms::repair_owners(root, &[crate::perms::KEYCHAIN_OWNER_SPEC]);
+        if let Some(err) = err {
+            eprintln!("fwprep: cannot restore the keychain's owner: {err}");
+        }
+        if res.repaired > 0 {
+            eprintln!("fwprep: restored the owner of {} keychain files", res.repaired);
+        }
+    }
+    let usage_enabled = !watch && screen_time_usage_enabled(root);
+    let restored: &[&str] = if usage_enabled { SCREEN_TIME_USAGE_LABELS } else { &[] };
+    let launchd_db = root.join("private/var/db/com.apple.xpc.launchd");
+    crate::data::disable_daemons_but(&launchd_db, watch, restored)?;
     prune_launchd_cache(root)?;
+    if !watch {
+        if let Err(err) = sync_optional_usage_jobs(root, usage_enabled) {
+            eprintln!("fwprep: retrying without Screen Time usage jobs: {err}");
+            if usage_enabled {
+                let _ = crate::data::disable_daemons_but(&launchd_db, watch, &[]);
+            }
+        }
+    }
     if watch {
         crate::cache::refresh_watch_cache_patches(root)?;
     } else {
         crate::cache::refresh_d27_cache_patches(root)?;
         crate::data::seed_screen_recording(root);
         crate::data::seed_single_home_press(root);
+        if let Err(err) = crate::audio::prepare_pad_speaker_audio(root) {
+            eprintln!("fwprep: cannot prepare iPad speaker audio: {err}");
+        }
         if let Err(err) = crate::data::seed_managed_global_prefs(root, false) {
             eprintln!("fwprep: cannot set managed global preferences: {err}");
         }
@@ -1328,7 +1508,7 @@ mod tests {
         for cellular in [false, true, false] {
             sync_ikernel_daemons(root, cellular).unwrap();
             let disabled = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
-            assert!([DUETEXPERTD, MOBILEASSETD].iter().all(|label| !disabled.contains_key(*label)));
+            assert!([DUETEXPERTD, MOBILEASSETD].iter().all(|label| !disabled.contains_key(label)));
             assert_eq!(parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(), fresh);
         }
         assert!([DUETEXPERTD, MOBILEASSETD].iter().all(|label| disabled_labels(true).contains(label)));
@@ -1853,7 +2033,14 @@ mod tests {
                         ("RunAtLoad", b(true)),
                         ("KeepAlive", b(true)),
                         ("LaunchEvents", dict([])),
-                        ("MachServices", dict([("com.apple.callkit.service", b(true))])),
+                        (
+                            "MachServices",
+                            dict([
+                                ("com.apple.callkit.callcontrollerhost", b(true)),
+                                ("com.apple.callkit.callsourcehost", b(true)),
+                                ("com.apple.telephonyutilities.callservicesdaemon.callstatecontroller", b(true)),
+                            ]),
+                        ),
                     ]),
                 ),
                 ("unrelated.plist", dict([("Label", s("com.apple.voicemail.vmd"))])),
@@ -1863,29 +2050,58 @@ mod tests {
         let cache = xpc.join("launchd.plist");
         write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
 
+        // Without native cellular, callservicesd is present on demand with CallKit services only.
         sync_ikernel_daemons(root, false).unwrap();
-        assert!(!parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap()["LaunchDaemons"]
-            .as_dictionary()
-            .unwrap()
-            .contains_key("calls.plist"));
+        let non_cell_jobs =
+            parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap()["LaunchDaemons"].as_dictionary().unwrap().clone();
+        assert_eq!(
+            non_cell_jobs.get("calls.plist"),
+            Some(&dict([
+                ("Label", s(CALLSERVICESD)),
+                (
+                    "MachServices",
+                    dict([
+                        ("com.apple.callkit.callcontrollerhost", b(true)),
+                        ("com.apple.callkit.callsourcehost", b(true)),
+                    ])
+                )
+            ]))
+        );
+        assert_eq!(non_cell_jobs.get("statuskit.plist"), Some(&dict([("Label", s(STATUSKIT))])));
+
         for native_cellular in [false, true, true, false] {
             sync_ikernel_daemons(root, native_cellular).unwrap();
             let disabled = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
             for label in CELLULAR_DISABLED_LABELS {
-                assert_eq!(disabled.get(*label), (!native_cellular).then_some(&Value::Boolean(true)));
+                assert_eq!(disabled.get(label), (!native_cellular).then_some(&Value::Boolean(true)));
             }
+            assert!(!disabled.contains_key(CALLSERVICESD));
+            assert!(!disabled.contains_key(STATUSKIT));
             assert_eq!(disabled.get("com.example.user-disabled"), Some(&b(true)));
             assert_eq!(disabled.get("com.apple.voicemail.vmd"), Some(&b(true)));
         }
+        // Enable native cellular again to verify full stock callservicesd MachServices are restored.
+        sync_ikernel_daemons(root, true).unwrap();
         let cache = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
         let jobs = cache["LaunchDaemons"].as_dictionary().unwrap();
         assert_eq!(jobs.len(), 7);
-        for name in ["imagent.plist", "statuskit.plist", "cmfsync.plist"] {
+        for name in ["imagent.plist", "cmfsync.plist"] {
             assert_eq!(jobs[name], stock.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()[name]);
         }
+        assert_eq!(jobs["statuskit.plist"], dict([("Label", s(STATUSKIT))]));
         assert_eq!(
             jobs["calls.plist"],
-            dict([("Label", s(CALLSERVICESD)), ("MachServices", dict([("com.apple.callkit.service", b(true))]))])
+            dict([
+                ("Label", s(CALLSERVICESD)),
+                (
+                    "MachServices",
+                    dict([
+                        ("com.apple.callkit.callcontrollerhost", b(true)),
+                        ("com.apple.callkit.callsourcehost", b(true)),
+                        ("com.apple.telephonyutilities.callservicesdaemon.callstatecontroller", b(true)),
+                    ])
+                )
+            ])
         );
         assert_eq!(
             jobs["cellular.plist"],
@@ -2418,7 +2634,6 @@ mod tests {
         let lds = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
         for removed in [
             "/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
-            "/System/Library/LaunchAgents/com.apple.replayd.plist",
             "/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
         ] {
             assert!(!lds.contains_key(removed), "expected {removed} pruned from launchd.plist");
@@ -2428,10 +2643,15 @@ mod tests {
             lds.contains_key("/System/Library/LaunchDaemons/com.apple.airportd.plist"),
             "airportd must remain enabled for macOS Wi-Fi"
         );
+        assert!(
+            lds.contains_key("/System/Library/LaunchAgents/com.apple.replayd.plist"),
+            "replayd must stay enabled on demand for ScreenCaptureKit (19cd15c6)"
+        );
         assert!(lds.contains_key("/System/Library/LaunchAgents/com.apple.Finder.plist"));
         assert!(!root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
         assert!(!root.join("Library/Application Support/iDroid/desktop-init.rb").exists());
-        assert!(!root.join("System/Library/LaunchAgents/com.apple.replayd.plist").exists());
+        assert!(root.join("System/Library/LaunchAgents/com.apple.replayd.plist").exists());
+        assert!(!root.join("System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist").exists());
 
         // Second run with matching stamp must be a no-op (overwrite launchd.plist with sentinel and ensure untouched).
         let sentinel = b"sentinel-keep";
@@ -2816,5 +3036,125 @@ mod tests {
             assert_eq!(disabled.get(label), Some(&b(true)), "{label} not disabled in disabled.plist");
         }
         assert!(!disabled.contains_key("com.apple.symptomsd"));
+    }
+
+    #[test]
+    fn screen_time_usage_enabled_gates_optional_usage_jobs() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let cs = root.join("System/Library/CoreServices");
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        let prefs = root.join("private/var/mobile/Library/Preferences");
+        fs::create_dir_all(&cs).unwrap();
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        fs::create_dir_all(&prefs).unwrap();
+        write_plist(cs.join("SystemVersion.plist"), &dict([("ProductName", s("iPhone OS"))])).unwrap();
+
+        // Missing plist => default enabled on iOS/iPadOS.
+        assert!(screen_time_usage_enabled(root));
+
+        let ctx_key = "/System/Library/LaunchDaemons/com.apple.contextstored.plist";
+        let usage_key = "/System/Library/LaunchDaemons/com.apple.UsageTrackingAgent.plist";
+        let stock = dict([(
+            "LaunchDaemons",
+            dict([
+                (
+                    ctx_key,
+                    dict([
+                        ("Label", s("com.apple.contextstored")),
+                        ("RunAtLoad", b(true)),
+                        ("KeepAlive", b(true)),
+                        ("MachServices", dict([("com.apple.contextstored", b(true))])),
+                    ]),
+                ),
+                (
+                    usage_key,
+                    dict([
+                        ("Label", s("com.apple.UsageTrackingAgent")),
+                        ("RunAtLoad", b(true)),
+                        ("MachServices", dict([("com.apple.UsageTrackingAgent", b(true))])),
+                    ]),
+                ),
+            ]),
+        )]);
+        let cache = xpc.join("launchd.plist");
+        write_plist(xpc.join("launchd.plist.orig"), &stock).unwrap();
+        write_plist(&cache, &stock).unwrap();
+
+        // Explicit opt-out: both jobs pruned and disabled.
+        write_plist(prefs.join("com.apple.ScreenTimeAgent.plist"), &dict([("ScreenTimeEnabled", b(false))])).unwrap();
+        assert!(!screen_time_usage_enabled(root));
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(disabled.get("com.apple.contextstored"), Some(&b(true)));
+        assert_eq!(disabled.get("com.apple.UsageTrackingAgent"), Some(&b(true)));
+        let doc = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = doc["LaunchDaemons"].as_dictionary().unwrap();
+        assert!(!jobs.contains_key(ctx_key));
+        assert!(!jobs.contains_key(usage_key));
+
+        // Opted back in via ScreenTimeAgent plist: both jobs restored on demand and removed from disabled.plist.
+        write_plist(prefs.join("com.apple.ScreenTimeAgent.plist"), &dict([("ScreenTimeEnabled", b(true))])).unwrap();
+        assert!(screen_time_usage_enabled(root));
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap().into_dictionary().unwrap();
+        assert!(!disabled.contains_key("com.apple.contextstored"));
+        assert!(!disabled.contains_key("com.apple.UsageTrackingAgent"));
+        let doc = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = doc["LaunchDaemons"].as_dictionary().unwrap();
+        let ctx = jobs.get(ctx_key).and_then(Value::as_dictionary).unwrap();
+        assert!(ctx.contains_key("MachServices"));
+        assert!(!ctx.contains_key("RunAtLoad") && !ctx.contains_key("KeepAlive"));
+        assert!(jobs.contains_key(usage_key));
+    }
+
+    #[test]
+    fn osanalyticshelper_is_on_demand_on_ios_and_disabled_on_watch() {
+        assert!(!LAUNCHD_DISABLED_LABELS.contains(&OSANALYTICS_HELPER));
+        assert!(WATCH_DISABLED_LABELS.contains(&OSANALYTICS_HELPER));
+        let key = "/System/Library/LaunchDaemons/com.apple.osanalytics.osanalyticshelper.plist";
+        let events = dict([("com.apple.xpc.activity", dict([("com.apple.osanalytics.submit", dict([]))]))]);
+        let stock = dict([(
+            "LaunchDaemons",
+            dict([(
+                key,
+                dict([
+                    ("Label", s(OSANALYTICS_HELPER)),
+                    ("RunAtLoad", b(true)),
+                    ("KeepAlive", b(true)),
+                    ("MachServices", dict([("com.apple.osanalytics.osanalyticshelper", b(true))])),
+                    ("LaunchEvents", events.clone()),
+                ]),
+            )]),
+        )]);
+        let mut ios = stock.as_dictionary().unwrap().clone();
+        prune_launchd_doc(&mut ios);
+        let job = ios["LaunchDaemons"].as_dictionary().unwrap().get(key).and_then(Value::as_dictionary).unwrap();
+        assert_eq!(job.get("LaunchEvents"), Some(&events));
+        assert!(!job.contains_key("RunAtLoad") && !job.contains_key("KeepAlive"));
+
+        let mut watch = stock.as_dictionary().unwrap().clone();
+        prune_launchd_doc_for(&mut watch, true);
+        assert!(!watch["LaunchDaemons"].as_dictionary().unwrap().contains_key(key));
+    }
+
+    #[test]
+    fn phone_root_identifies_iphone_and_excludes_ipad_watch_and_mac() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        assert!(phone_root(root), "bare root defaults to iPhone");
+
+        let cs = root.join("System/Library/CoreServices");
+        fs::create_dir_all(&cs).unwrap();
+        write_plist(cs.join("SystemVersion.plist"), &dict([("ProductName", s("iPadOS"))])).unwrap();
+        assert!(!phone_root(root));
+        write_plist(cs.join("SystemVersion.plist"), &dict([("ProductName", s("Watch OS"))])).unwrap();
+        assert!(!phone_root(root));
+        write_plist(cs.join("SystemVersion.plist"), &dict([("ProductName", s("macOS"))])).unwrap();
+        assert!(!phone_root(root));
+        write_plist(cs.join("SystemVersion.plist"), &dict([("ProductName", s("iPhone OS"))])).unwrap();
+        assert!(phone_root(root));
     }
 }

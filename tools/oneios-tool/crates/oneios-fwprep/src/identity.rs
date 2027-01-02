@@ -205,13 +205,31 @@ pub fn panel_for_model(model: &str) -> Option<[i32; 3]> {
     }
 }
 
+/// The `kern.version` of systems older than the one `ikernel` reports by itself, by build.
+/// The default phone's root gets an identity file only for one of these.
+pub fn kernel_version_for_build(build: &str) -> Option<&'static str> {
+    match build {
+        "22G100" => Some(
+            "Darwin Kernel Version 24.6.0: Tue Jul 15 21:54:59 PDT 2025; root:xnu-11417.140.69~16/RELEASE_ARM64_T8110",
+        ),
+        _ => None,
+    }
+}
+
 /// Write or remove the identity file beside the registry in `dir`
 /// (`System/Library/Caches/idroid` of a root, or a standalone directory).
 pub fn write_identity(dir: impl AsRef<Path>, dt: &DtNode) -> Result<()> {
     let dir = dir.as_ref();
     let path = dir.join(IDENTITY_FILE);
     let model = dt.prop("model").map(cstr).unwrap_or_default();
-    if model.is_empty() || model == PHONE_MODEL {
+    let root = dir.join("../../../..");
+    let (os_version, os_build) = std::fs::read(root.join("System/Library/CoreServices/SystemVersion.plist"))
+        .ok()
+        .and_then(|bytes| unmarshal(&bytes).ok())
+        .map(|sv| (str_field(&sv, "ProductVersion"), str_field(&sv, "ProductBuildVersion")))
+        .unwrap_or_default();
+    let kernel = kernel_version_for_build(&os_build);
+    if model.is_empty() || (model == PHONE_MODEL && kernel.is_none()) {
         match remove(&path) {
             Err(err) if !err.is_not_exist() => return Err(err),
             _ => return Ok(()),
@@ -228,12 +246,12 @@ pub fn write_identity(dir: impl AsRef<Path>, dt: &DtNode) -> Result<()> {
     if model.starts_with("iPad") {
         lines.push("hostname=iPad".to_string());
     }
-    let root = dir.join("../../../..");
-    if let Ok(bytes) = std::fs::read(root.join("System/Library/CoreServices/SystemVersion.plist")) {
-        if let Ok(sv) = unmarshal(&bytes) {
-            lines.push(format!("os_version={}", str_field(&sv, "ProductVersion")));
-            lines.push(format!("os_build={}", str_field(&sv, "ProductBuildVersion")));
-        }
+    if !os_version.is_empty() {
+        lines.push(format!("os_version={os_version}"));
+        lines.push(format!("os_build={os_build}"));
+    }
+    if let Some(kv) = kernel {
+        lines.push(format!("kern_version={kv}"));
     }
     if let Some([w, h, ppi]) = panel_for_model(&model) {
         lines.push(format!("panel_width={w}"));
@@ -399,5 +417,35 @@ mod tests {
         assert!(!fixed.exists());
         assert!(!uuid.exists());
         assert!(!invalidate_mobilegestalt_cache(tmp.path()).unwrap());
+    }
+
+    #[test]
+    fn phone_ios18_writes_identity_with_kern_version_and_ios27_removes_it() {
+        let tmp = TempDir::new();
+        let id_dir = tmp.join("System/Library/Caches/idroid");
+        let cs_dir = tmp.join("System/Library/CoreServices");
+        std::fs::create_dir_all(&id_dir).unwrap();
+        std::fs::create_dir_all(&cs_dir).unwrap();
+        let dt = dt_with(&[
+            ("model", b"iPhone14,7\0"),
+            ("compatible", b"D27AP\0iPhone14,7\0AppleARM\0"),
+            ("target-type", b"D27\0"),
+        ]);
+
+        // iOS 18.6.2 (22G100) needs an identity file with kern_version.
+        let sv18 = dict([("ProductVersion", s("18.6.2")), ("ProductBuildVersion", s("22G100"))]);
+        std::fs::write(cs_dir.join("SystemVersion.plist"), marshal_xml(&sv18).unwrap()).unwrap();
+        write_identity(&id_dir, &dt).unwrap();
+        let text = std::fs::read_to_string(id_dir.join(IDENTITY_FILE)).unwrap();
+        assert!(text.contains("machine=iPhone14,7\n"));
+        assert!(text.contains("os_version=18.6.2\n"));
+        assert!(text.contains("os_build=22G100\n"));
+        assert!(text.contains("kern_version=Darwin Kernel Version 24.6.0:"));
+
+        // Default iOS 27.2.1 (24B156) on iPhone14,7 removes the identity file.
+        let sv27 = dict([("ProductVersion", s("27.2.1")), ("ProductBuildVersion", s("24B156"))]);
+        std::fs::write(cs_dir.join("SystemVersion.plist"), marshal_xml(&sv27).unwrap()).unwrap();
+        write_identity(&id_dir, &dt).unwrap();
+        assert!(!id_dir.join(IDENTITY_FILE).exists());
     }
 }

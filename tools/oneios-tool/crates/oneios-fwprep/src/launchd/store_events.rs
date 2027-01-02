@@ -6,6 +6,11 @@
 use plist::{Dictionary, Value};
 
 const WEATHERD: &str = "com.apple.weatherd";
+const OSANALYTICS_HELPER: &str = "com.apple.osanalytics.osanalyticshelper";
+const HEALTHD: &str = "com.apple.healthd";
+const HEALTH_SYSTEM_TASKS: &str = "com.apple.bg.system.task";
+const HEALTH_RESTORE_TASKS: [&str; 2] =
+    ["com.apple.healthd.post-install-update.fastpass", "com.apple.healthd.sync.cloud.initial-restore.fastpass"];
 const NOTIFY: &str = "com.apple.notifyd.matching";
 const DIST: &str = "com.apple.distnoted.matching";
 const TRUSTED: &str = "com.apple.distnoted.matching.trusted";
@@ -110,16 +115,40 @@ const RULES: &[(&str, &str, &[&str])] = &[
 ];
 
 pub(super) fn has_rules(label: &str) -> bool {
-    label == WEATHERD || RULES.iter().any(|&(job, _, _)| label == job)
+    matches!(label, WEATHERD | OSANALYTICS_HELPER | HEALTHD) || RULES.iter().any(|&(job, _, _)| label == job)
+}
+
+/// Health can wait for the first cloud restore after sign-in (iDroid #5875, #6190).
+/// Keep only the pair of one-shot FastPass tasks with their firmware conditions,
+/// without enabling periodic sync.
+fn health_restore_events(events: &Dictionary) -> Option<Value> {
+    let tasks = events.get(HEALTH_SYSTEM_TASKS)?.as_dictionary()?;
+    let mut keep = Dictionary::new();
+    for id in HEALTH_RESTORE_TASKS {
+        let task = tasks.get(id)?.as_dictionary()?;
+        let once = task.get("NonRepeatingTask")?.as_dictionary()?;
+        if !once.get("FastPassTask").is_some_and(|v| v.as_dictionary().is_some()) || task.contains_key("RepeatingTask")
+        {
+            return None;
+        }
+        keep.insert(id.into(), Value::Dictionary(task.clone()));
+    }
+    let mut root = Dictionary::new();
+    root.insert(HEALTH_SYSTEM_TASKS.into(), Value::Dictionary(keep));
+    Some(Value::Dictionary(root))
 }
 
 fn selected(stock: &Dictionary) -> Option<Value> {
     let label = stock.get("Label")?.as_string()?;
     let events = stock.get("LaunchEvents")?.as_dictionary()?;
-    // On iOS, weatherd relies on the firmware's XPC activity and background
-    // URL session events to wake before Weather opens (iDroid #2592).
-    if label == WEATHERD {
+    // On iOS, weatherd and osanalyticshelper rely on their LaunchEvents XPC
+    // activity declarations (osanalyticshelper asserts on its XPC activities
+    // when LaunchEvents is stripped; iDroid #2592, #5430).
+    if matches!(label, WEATHERD | OSANALYTICS_HELPER) {
         return Some(Value::Dictionary(events.clone()));
+    }
+    if label == HEALTHD {
+        return health_restore_events(events);
     }
     let mut keep = Dictionary::new();
     for &(job, stream, names) in RULES {
@@ -222,5 +251,79 @@ mod tests {
         prune(&mut plain, false);
         assert!(!plain.contains_key("LaunchEvents"));
         assert!(has_rules(WEATHERD));
+    }
+
+    #[test]
+    fn osanalyticshelper_keeps_launch_events_on_ios_only() {
+        let events = dict([("com.apple.xpc.activity", dict([("com.apple.osanalytics.submit", dict([]))]))]);
+        let mut ios =
+            dict([("Label", s(OSANALYTICS_HELPER)), ("LaunchEvents", events.clone())]).into_dictionary().unwrap();
+        let mut watch = ios.clone();
+        prune(&mut ios, false);
+        assert_eq!(ios.get("LaunchEvents"), Some(&events));
+        prune(&mut watch, true);
+        assert!(!watch.contains_key("LaunchEvents"));
+        assert!(has_rules(OSANALYTICS_HELPER));
+    }
+
+    #[test]
+    fn healthd_keeps_only_initial_cloud_restore_fastpass_tasks() {
+        let post_install = dict([("NonRepeatingTask", dict([("FastPassTask", dict([("FeatureCodes", dict([]))]))]))]);
+        let initial_restore =
+            dict([("NonRepeatingTask", dict([("FastPassTask", dict([("RequiresNetworkConnectivity", dict([]))]))]))]);
+        let periodic = dict([("RepeatingTask", dict([("Interval", dict([]))]))]);
+        let events = dict([
+            (
+                HEALTH_SYSTEM_TASKS,
+                dict([
+                    (HEALTH_RESTORE_TASKS[0], post_install.clone()),
+                    (HEALTH_RESTORE_TASKS[1], initial_restore.clone()),
+                    ("com.apple.healthd.periodic-sync", periodic.clone()),
+                ]),
+            ),
+            (NOTIFY, dict([("com.apple.healthd.other", dict([]))])),
+        ]);
+        let expected = dict([(
+            HEALTH_SYSTEM_TASKS,
+            dict([(HEALTH_RESTORE_TASKS[0], post_install.clone()), (HEALTH_RESTORE_TASKS[1], initial_restore)]),
+        )]);
+
+        let mut ios = dict([("Label", s(HEALTHD)), ("LaunchEvents", events)]).into_dictionary().unwrap();
+        let mut watch = ios.clone();
+        prune(&mut ios, false);
+        assert_eq!(ios.get("LaunchEvents"), Some(&expected));
+        prune(&mut watch, true);
+        assert!(!watch.contains_key("LaunchEvents"));
+
+        // Missing one of the pair or mixing in RepeatingTask drops LaunchEvents completely.
+        let mut missing_one = dict([
+            ("Label", s(HEALTHD)),
+            ("LaunchEvents", dict([(HEALTH_SYSTEM_TASKS, dict([(HEALTH_RESTORE_TASKS[0], post_install.clone())]))])),
+        ])
+        .into_dictionary()
+        .unwrap();
+        prune(&mut missing_one, false);
+        assert!(!missing_one.contains_key("LaunchEvents"));
+
+        let mut mixed_repeating = post_install.into_dictionary().unwrap();
+        mixed_repeating.insert("RepeatingTask".into(), dict([]));
+        let mut bad = dict([
+            ("Label", s(HEALTHD)),
+            (
+                "LaunchEvents",
+                dict([(
+                    HEALTH_SYSTEM_TASKS,
+                    dict([
+                        (HEALTH_RESTORE_TASKS[0], Value::Dictionary(mixed_repeating)),
+                        (HEALTH_RESTORE_TASKS[1], dict([("NonRepeatingTask", dict([("FastPassTask", dict([]))]))])),
+                    ]),
+                )]),
+            ),
+        ])
+        .into_dictionary()
+        .unwrap();
+        prune(&mut bad, false);
+        assert!(!bad.contains_key("LaunchEvents"));
+        assert!(has_rules(HEALTHD));
     }
 }

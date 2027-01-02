@@ -29,9 +29,62 @@ pub const DEEP_FRAMEBUFFER_KEY: &str = "CAEnableDeepFramebuffer";
 pub const ARKIT_PLANE_ML_KEY: &str = "com.apple.arkit.planeEstimation.mlOnANEDevices";
 
 const MALFORMED_MANAGED_GLOBAL_PREFS_PREFIX: &str = "malformed managed global preferences";
+const MALFORMED_MANAGED_CORE_ANIMATION_PREFS_PREFIX: &str = "malformed managed Core Animation preferences";
 
 fn is_malformed_managed_global_prefs(err: &Error) -> bool {
     matches!(err, Error::Msg(m) if m.starts_with(MALFORMED_MANAGED_GLOBAL_PREFS_PREFIX))
+}
+
+fn is_malformed_managed_core_animation_prefs(err: &Error) -> bool {
+    matches!(err, Error::Msg(m) if m.starts_with(MALFORMED_MANAGED_CORE_ANIMATION_PREFS_PREFIX))
+}
+
+/// Sets `CAEnableMedina = false` in `/private/var/Managed Preferences/mobile/com.apple.coreanimation.plist`
+/// while preserving any unrelated managed preferences, file mode, and guest xattrs.
+/// Malformed or non-dictionary files are left untouched and reported as a malformed error so
+/// scripted boots can continue.
+pub fn seed_managed_core_animation_prefs(root: &Path) -> Result<()> {
+    let path = root.join("private/var/Managed Preferences/mobile/com.apple.coreanimation.plist");
+    match fs::symlink_metadata(&path) {
+        Ok(info) if info.is_file() => {
+            let raw = read_file(&path)?;
+            match unmarshal(&raw) {
+                Ok(Value::Dictionary(_)) => {}
+                Ok(_) => {
+                    return Err(errorf!(
+                        "{MALFORMED_MANAGED_CORE_ANIMATION_PREFS_PREFIX}: {}: not a dictionary",
+                        path.display()
+                    ));
+                }
+                Err(err) => {
+                    return Err(errorf!("{MALFORMED_MANAGED_CORE_ANIMATION_PREFS_PREFIX}: {}: {err}", path.display()));
+                }
+            }
+        }
+        Ok(_) => return Err(errorf!("{}: not a regular file", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                mkdir_all(parent, 0o755)?;
+            }
+        }
+        Err(err) => return Err(path_err("lstat", &path)(err)),
+    }
+    update_preference(path, 0o644, |old| {
+        let mut values = match old {
+            Some(raw) => unmarshal(raw)?.into_dictionary().unwrap_or_default(),
+            None => Dictionary::new(),
+        };
+        if values.get("CAEnableMedina") == Some(&b(false)) {
+            return Ok(None);
+        }
+        values.insert("CAEnableMedina".into(), b(false));
+        let val = Value::Dictionary(values);
+        if old.is_some_and(|raw| !raw.starts_with(b"bplist")) {
+            marshal_xml_indent(&val).map(Some)
+        } else {
+            marshal_binary(&val).map(Some)
+        }
+    })
 }
 
 /// On a stopped root, remove only the previous boot's trees that launchd's
@@ -201,7 +254,12 @@ pub fn prepare_data_with_island_fill(root: &Path, ikernel: &str, lockscreen: boo
     write_plist(sys_prefs.join(".GlobalPreferences.plist"), &ca_fb_prefs)?;
     write_plist(prefs.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
     write_plist(root_prefs.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
-    write_plist(managed.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
+    if let Err(err) = seed_managed_core_animation_prefs(root) {
+        if !is_malformed_managed_core_animation_prefs(&err) {
+            return Err(err);
+        }
+        eprintln!("fwprep: keeping damaged managed Core Animation preferences: {err}");
+    }
     if let Err(err) = seed_managed_global_prefs(root, watch) {
         if !is_malformed_managed_global_prefs(&err) {
             return Err(err);
@@ -212,6 +270,9 @@ pub fn prepare_data_with_island_fill(root: &Path, ikernel: &str, lockscreen: boo
     if !watch {
         seed_screen_recording(root);
         seed_single_home_press(root);
+        if let Err(err) = crate::audio::prepare_pad_speaker_audio(root) {
+            eprintln!("fwprep: cannot prepare iPad speaker audio: {err}");
+        }
         // Seed only new AirPlay domains here. sync-v54 handles the guarded merge
         // of existing guest files, including their ownership metadata.
         let airplay = root.join(AIRPLAY_PREFS);
@@ -373,7 +434,7 @@ pub(crate) fn update_preference(
 fn merge_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Result<()> {
     let path = path.as_ref();
     let mut map = match read_file(path) {
-        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_else(Dictionary::new),
+        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_default(),
         Err(err) if err.is_not_exist() => Dictionary::new(),
         Err(err) => return Err(err),
     };
@@ -386,13 +447,13 @@ fn merge_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Res
 fn merge_plist_defaults(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Result<()> {
     let path = path.as_ref();
     let mut map = match read_file(path) {
-        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_else(Dictionary::new),
+        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_default(),
         Err(err) if err.is_not_exist() => Dictionary::new(),
         Err(err) => return Err(err),
     };
     let mut changed = false;
     for (k, v) in entries {
-        if !map.contains_key(*k) {
+        if !map.contains_key(k) {
             map.insert((*k).to_string(), v.clone());
             changed = true;
         }
@@ -719,7 +780,7 @@ fn apply_hosted_ios_prefs_inner(v: &Path, clear_lock: bool) -> Result<()> {
 fn merge_xml_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Result<()> {
     let path = path.as_ref();
     let mut map = match read_file(path) {
-        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_else(Dictionary::new),
+        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_default(),
         Err(err) if err.is_not_exist() => Dictionary::new(),
         Err(err) => return Err(err),
     };
@@ -1140,6 +1201,12 @@ fn combined_output(cmd: &mut Command) -> (Vec<u8>, String) {
 }
 
 pub fn disable_daemons(dir: &Path, watch: bool) -> Result<()> {
+    disable_daemons_but(dir, watch, &[])
+}
+
+/// Write `disabled.plist`, leaving any labels in `restored` enabled (removed from
+/// `disabled.plist`) for on-demand launch.
+pub fn disable_daemons_but(dir: &Path, watch: bool, restored: &[&str]) -> Result<()> {
     mkdir_all(dir, 0o755)?;
     let path = dir.join("disabled.plist");
     let old = match read_file(&path) {
@@ -1157,6 +1224,10 @@ pub fn disable_daemons(dir: &Path, watch: bool) -> Result<()> {
         disabled.remove(label);
     }
     for label in disabled_labels(watch) {
+        if restored.contains(&label) {
+            disabled.remove(label);
+            continue;
+        }
         disabled.insert(label.into(), b(true));
     }
     let out = marshal_xml_indent(&Value::Dictionary(disabled))?;
@@ -2242,5 +2313,37 @@ mod tests {
         fs::create_dir(&path).unwrap();
         let err = prepare_data(&root, "", false).unwrap_err();
         assert!(!is_malformed_managed_global_prefs(&err), "I/O error misclassified as malformed: {err}");
+    }
+
+    #[test]
+    fn test_seed_managed_core_animation_prefs_preserves_unrelated_and_malformed() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let path = root.join("private/var/Managed Preferences/mobile/com.apple.coreanimation.plist");
+        mkdir_all(path.parent().unwrap(), 0o755).unwrap();
+
+        // Existing unrelated managed preferences are preserved alongside CAEnableMedina=false.
+        write_plist(&path, &dict([("UnrelatedKey", s("keep"))])).unwrap();
+        seed_managed_core_animation_prefs(root).unwrap();
+        let doc = unmarshal(&read_file(&path).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(doc.get("UnrelatedKey"), Some(&s("keep")));
+        assert_eq!(doc.get("CAEnableMedina"), Some(&b(false)));
+
+        // Malformed and non-dictionary files are left untouched and classified as malformed.
+        for bad in [
+            &b"not a plist"[..],
+            &b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array/></plist>"[..],
+        ] {
+            fs::write(&path, bad).unwrap();
+            let err = seed_managed_core_animation_prefs(root).unwrap_err();
+            assert!(is_malformed_managed_core_animation_prefs(&err), "expected malformed error: {err}");
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+
+        // Directory at target path is a real I/O error, not malformed.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let err = seed_managed_core_animation_prefs(root).unwrap_err();
+        assert!(!is_malformed_managed_core_animation_prefs(&err), "expected non-malformed error: {err}");
     }
 }

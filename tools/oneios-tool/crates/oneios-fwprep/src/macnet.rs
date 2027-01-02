@@ -52,11 +52,9 @@ pub fn read_mac_ipv4(home: &Path, ipv4_source: Option<&dyn Fn() -> Option<Ipv4Ad
         return Err(errorf!("network-v4 has {} trailing bytes", raw.len() % 16));
     }
     let mut candidates = Vec::new();
-    for chunk in raw.chunks_exact(16) {
+    let mut partial = Vec::new();
+    for chunk in raw.as_chunks::<16>().0 {
         let flags = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-        if flags & 1 == 0 {
-            continue; // an address with no default route reaches no Internet
-        }
         let addr = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
         if addr.is_unspecified() {
             continue;
@@ -64,7 +62,21 @@ pub fn read_mac_ipv4(home: &Path, ipv4_source: Option<&dyn Fn() -> Option<Ipv4Ad
         let mask = Ipv4Addr::new(chunk[4], chunk[5], chunk[6], chunk[7]);
         let gw = Ipv4Addr::new(chunk[8], chunk[9], chunk[10], chunk[11]);
         let router = (!gw.is_unspecified()).then_some(gw);
-        candidates.push(MacIpv4 { addr, mask, router, dns: Vec::new() });
+        let cand = MacIpv4 { addr, mask, router, dns: Vec::new() };
+        if flags & 1 == 0 {
+            partial.push(cand);
+            continue;
+        }
+        candidates.push(cand);
+    }
+    // An address with no default route reaches no Internet, unless it is a VPN that leaves
+    // only private or reserved addresses out: Android then sends Internet traffic from it.
+    if candidates.is_empty() && !partial.is_empty() {
+        if let Some(src) = ipv4_source.and_then(|f| f()) {
+            if let Some(found) = partial.into_iter().find(|cand| cand.addr == src) {
+                candidates.push(found);
+            }
+        }
     }
     if candidates.is_empty() {
         return Ok(None);
@@ -154,14 +166,15 @@ pub fn sync_mac_ethernet_with_source(root: &Path, ipv4_source: Option<&dyn Fn() 
             if method != "DHCP" && !auto_managed {
                 continue;
             }
+            // Direct links (cellular, TUN VPNs) have no IPv4 gateway; IPMonitor
+            // requires a Router to mark en0 routable and elect it primary.
+            let router = v.router.unwrap_or(v.addr);
             let mut want = Dictionary::new();
             want.insert("ConfigMethod".into(), s("Manual"));
             want.insert("Addresses".into(), Value::Array(vec![s(&v.addr.to_string())]));
             want.insert("SubnetMasks".into(), Value::Array(vec![s(&v.mask.to_string())]));
+            want.insert("Router".into(), s(&router.to_string()));
             want.insert(MAC_AUTO_IPV4_KEY.into(), b(true));
-            if let Some(router) = v.router {
-                want.insert("Router".into(), s(&router.to_string()));
-            }
             let want_val = Value::Dictionary(want);
             if svc.get("IPv4") != Some(&want_val) {
                 svc.insert("IPv4".into(), want_val);
@@ -351,5 +364,43 @@ mod tests {
         assert!(!dns.contains_key(MAC_AUTO_DNS_KEY));
         // Second call is a no-op.
         assert!(!sync_mac_dns(&mut svc, &["1.1.1.1".into()]));
+    }
+
+    #[test]
+    fn read_mac_ipv4_uses_vpn_partial_route_matching_outbound_source() {
+        let tmp = TempDir::new();
+        let mut entries = Vec::new();
+        // Partial (no default route, flags=0) VPN entry with zero gateway.
+        entries.extend_from_slice(&v4_entry([198, 18, 0, 1], [255, 255, 255, 255], [0, 0, 0, 0], 0));
+        write_file(tmp.join("network-v4"), &entries, 0o644).unwrap();
+
+        // Without matching source, partial record is ignored.
+        let other = || Some(Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(read_mac_ipv4(tmp.path(), Some(&other)).unwrap(), None);
+
+        // Matching outbound source selects the VPN record.
+        let vpn_src = || Some(Ipv4Addr::new(198, 18, 0, 1));
+        let got = read_mac_ipv4(tmp.path(), Some(&vpn_src)).unwrap().expect("expected VPN candidate");
+        assert_eq!(got.addr, Ipv4Addr::new(198, 18, 0, 1));
+        assert_eq!(got.router, None);
+    }
+
+    #[test]
+    fn sync_mac_ethernet_publishes_on_link_router_when_gateway_is_zero() {
+        let tmp = TempDir::new();
+        let root = tmp.join("mac-root");
+        let prefs_path = root.join(MAC_SC_PREFS_REL_PATH);
+        mkdir_all(prefs_path.parent().unwrap(), 0o755).unwrap();
+        write_xml_plist(&prefs_path, &prefs_doc(dict([("ConfigMethod", s("DHCP"))]), None)).unwrap();
+        write_file(tmp.join("network-v4"), &v4_entry([192, 0, 0, 4], [255, 255, 255, 255], [0, 0, 0, 0], 1), 0o644)
+            .unwrap();
+
+        sync_mac_ethernet_with_source(&root, None).unwrap();
+        let doc = unmarshal(&read_file(&prefs_path).unwrap()).unwrap().into_dictionary().unwrap();
+        let ipv4 = doc["NetworkServices"].as_dictionary().unwrap()["SVC-0"].as_dictionary().unwrap()["IPv4"]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(ipv4["Addresses"], strs(&["192.0.0.4"]));
+        assert_eq!(ipv4["Router"], s("192.0.0.4"));
     }
 }
