@@ -95,9 +95,104 @@ pub struct PendingFrame {
     pub sent_us: u32,
 }
 
-/// Guest RAM and the table, both mapped read-only.
+/// Guest RAM, either one memfd or a contiguous virtual mapping of the A55's separate dma-bufs.
+enum RamMap {
+    Single(Map),
+    Chunked(ChunkedRam),
+}
+
+impl RamMap {
+    fn len(&self) -> usize {
+        match self { Self::Single(m) => m.len(), Self::Chunked(m) => m.len }
+    }
+    fn is_ready(&self) -> bool {
+        match self { Self::Single(_) => true, Self::Chunked(m) => m.is_ready() }
+    }
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Single(m) => m.bytes(),
+            Self::Chunked(m) => {
+                assert!(m.is_ready(), "a chunked RAM map before its last chunk");
+                // SAFETY: ChunkedRam reserves the full range and only marks it ready after every page-aligned chunk
+                // has been mapped read-only. The mapping lives until ChunkedRam is dropped.
+                unsafe { std::slice::from_raw_parts(m.ptr.cast::<u8>(), m.len) }
+            }
+        }
+    }
+}
+
+/// A reserved contiguous RAM view filled in order from the chunk descriptors sent by xnuhost.
+struct ChunkedRam {
+    ptr: *mut libc::c_void,
+    len: usize,
+    chunk_size: u64,
+    expected: u32,
+    next: u32,
+    fds: Vec<OwnedFd>,
+}
+
+impl ChunkedRam {
+    fn pending(len: usize) -> Self {
+        Self { ptr: std::ptr::null_mut(), len, chunk_size: 0, expected: 0, next: 0, fds: Vec::new() }
+    }
+
+    fn is_ready(&self) -> bool { self.ptr != std::ptr::null_mut() && self.expected != 0 && self.next == self.expected }
+
+    fn add_batch(&mut self, start: u32, chunk_size: u32, fds: Vec<OwnedFd>) -> bool {
+        const MAX_CHUNKS: u32 = 1024;
+        if fds.is_empty() || fds.len() > sys::MAX_FDS || start != self.next || chunk_size == 0 || chunk_size > (64 << 20) {
+            return false;
+        }
+        // Determine and reserve the virtual range on the first batch. The last DMA-BUF may be shorter than a chunk.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 || u64::from(chunk_size) % page as u64 != 0 { return false; }
+        if self.chunk_size == 0 {
+            let count = (self.len as u64).div_ceil(u64::from(chunk_size));
+            if count == 0 || count > u64::from(MAX_CHUNKS) { return false; }
+            // SAFETY: reserve a new address range; MAP_FIXED below only replaces exact subranges of this reservation.
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), self.len, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+            if p == libc::MAP_FAILED { return false; }
+            self.ptr = p;
+            self.chunk_size = u64::from(chunk_size);
+            self.expected = count as u32;
+        } else if self.chunk_size != u64::from(chunk_size) {
+            return false;
+        }
+        let count = fds.len() as u32;
+        if start.checked_add(count).is_none_or(|end| end > self.expected) { return false; }
+        for (offset, fd) in fds.iter().enumerate() {
+            let index = start + offset as u32;
+            let at = u64::from(index) * self.chunk_size;
+            let bytes = (self.len as u64 - at).min(self.chunk_size);
+            if bytes == 0 || bytes % page as u64 != 0 { return false; }
+            let Ok(bytes_usize) = usize::try_from(bytes) else { return false };
+            let target = unsafe { self.ptr.cast::<u8>().add(at as usize) };
+            // SAFETY: the chunk lies inside the reserved RAM range; the dma-buf starts at offset zero and is read-only.
+            let mapped = unsafe { libc::mmap(target.cast(), bytes_usize, libc::PROT_READ, libc::MAP_SHARED | libc::MAP_FIXED, fd.as_raw_fd(), 0) };
+            if mapped == libc::MAP_FAILED || mapped != target.cast() { return false; }
+        }
+        self.next += count;
+        self.fds.extend(fds);
+        true
+    }
+}
+
+impl Drop for ChunkedRam {
+    fn drop(&mut self) {
+        if self.ptr != std::ptr::null_mut() {
+            // SAFETY: the whole reserved range belongs to this value, including every mapped chunk.
+            unsafe { libc::munmap(self.ptr, self.len) };
+        }
+    }
+}
+
+// SAFETY: the address range and its owned descriptors are process memory with no thread affinity.
+unsafe impl Send for ChunkedRam {}
+unsafe impl Sync for ChunkedRam {}
+
+/// Guest RAM and the table, mapped read-only. `_fds` retains the memfd/table descriptors for the mapping lifetime.
 struct Memory {
-    ram: Map,
+    ram: RamMap,
     table: Map,
     slots: u32,
     slot_bytes: u32,
@@ -121,7 +216,7 @@ impl Direct {
 
     /// Whether xnuhost's "memory" came and was mapped.
     pub fn is_mapped(&self) -> bool {
-        self.memory.is_some()
+        self.memory.as_ref().is_some_and(|m| m.ram.is_ready())
     }
 
     pub fn ram_size(&self) -> u64 {
@@ -132,38 +227,46 @@ impl Direct {
         self.memory.as_ref().map_or(0, |m| m.slots)
     }
 
-    /// xnuhost's "memory" with its descriptors (the RAM memfd and the table memfd). Only the first usable one is
-    /// taken; anything else is dropped (its descriptors closed).
+    /// XHDM with two descriptors is the original single-memfd path (kept for old xnuhost builds). With one descriptor,
+    /// XHDM carries the table and the following XHDC packets supply the guest RAM's DMA-BUF chunks.
     pub(crate) fn take_memory(&mut self, m: &Message, fds: Vec<OwnedFd>) {
         let ram = Message::wide(m.a, m.b);
         let (slots, slot_bytes) = (m.c, m.d);
-        if self.memory.is_some()
-            || fds.len() != 2
-            || slots == 0
-            || slots > 64
-            || (slot_bytes as usize) < Slot::BYTES
-            || slot_bytes > 64 << 20
-            || slot_bytes % 8 != 0
-            || ram == 0
-        {
-            return;
-        }
-        let (Ok((ram_file, _)), Ok((table_file, _))) = (sys::file_size(fds[0].as_fd()), sys::file_size(fds[1].as_fd()))
-        else {
-            return;
+        if !matches!(fds.len(), 1 | 2) || slots == 0 || slots > 64
+            || (slot_bytes as usize) < Slot::BYTES || slot_bytes > 64 << 20 || slot_bytes % 8 != 0 || ram == 0
+        { self.memory = None; self.pending = None; return; }
+        let table_index = if fds.len() == 2 { 1 } else { 0 };
+        let (Ok((table_file, _))) = (sys::file_size(fds[table_index].as_fd()),) else { self.memory = None; return; };
+        let table_bytes = u64::from(slots) * u64::from(slot_bytes);
+        if table_bytes > table_file as u64 { self.memory = None; return; }
+        let Ok(table_len) = usize::try_from(table_bytes) else { self.memory = None; return; };
+        let Ok(table) = Map::new(fds[table_index].as_fd(), table_len, false) else { self.memory = None; return; };
+        let ram_map = if fds.len() == 2 {
+            let Ok((ram_file, _)) = sys::file_size(fds[0].as_fd()) else { self.memory = None; return; };
+            if ram > ram_file as u64 { self.memory = None; return; }
+            let Ok(ram_len) = usize::try_from(ram) else { self.memory = None; return; };
+            let Ok(map) = Map::new(fds[0].as_fd(), ram_len, false) else { self.memory = None; return; };
+            RamMap::Single(map)
+        } else {
+            let Ok(ram_len) = usize::try_from(ram) else { self.memory = None; return; };
+            RamMap::Chunked(ChunkedRam::pending(ram_len))
         };
-        let table_bytes = slots as u64 * slot_bytes as u64;
-        if (ram_file as u64) < ram || (table_file as u64) < table_bytes {
-            return;
-        }
-        let Ok(ram_map) = Map::new(fds[0].as_fd(), ram as usize, false) else { return };
-        let Ok(table) = Map::new(fds[1].as_fd(), table_bytes as usize, false) else { return };
         self.memory = Some(Memory { ram: ram_map, table, slots, slot_bytes, _fds: fds });
+        self.pending = None;
+    }
+
+    /// XHDC supplies up to four DMA-BUF descriptors for one contiguous run of the guest's RAM file.
+    pub(crate) fn take_memory_chunks(&mut self, m: &Message, fds: Vec<OwnedFd>) {
+        let result = self.memory.as_mut().is_some_and(|memory| match &mut memory.ram {
+            RamMap::Chunked(ram) => ram.add_batch(m.a, m.c, fds),
+            RamMap::Single(_) => false,
+        });
+        if !result { self.memory = None; self.pending = None; }
     }
 
     /// xnuhost's "frame": the newest frame wins (an older seq, or a slot past the table, changes nothing).
     pub(crate) fn offer(&mut self, slot: u32, seq: u64, sent_us: u32) {
-        if self.memory.as_ref().is_some_and(|m| slot < m.slots) && self.pending.is_none_or(|p| seq > p.seq) {
+        if self.memory.as_ref().is_some_and(|m| m.ram.is_ready() && slot < m.slots) && self.pending.is_none_or(|p| seq > p.seq) {
             self.pending = Some(PendingFrame { slot, seq, sent_us });
         }
     }
@@ -171,7 +274,7 @@ impl Direct {
     /// The rows of the pending frame's slot.
     pub(crate) fn walk(&self) -> Result<Walk<'_>> {
         let (Some(mem), Some(p)) = (&self.memory, self.pending) else { return Err(Errno(libc::EINVAL)) };
-        if p.slot >= mem.slots {
+        if p.slot >= mem.slots || !mem.ram.is_ready() {
             return Err(Errno(libc::EINVAL));
         }
         let table = mem.table.bytes();

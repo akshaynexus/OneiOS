@@ -31,6 +31,7 @@ pub enum Kind {
     Flush,
     Panel,
     Memory,
+    MemoryChunks,
     Frame,
     Done,
     Options,
@@ -43,6 +44,7 @@ impl Kind {
             Kind::Flush => *b"XHDF",
             Kind::Panel => *b"XHDP",
             Kind::Memory => *b"XHDM",
+            Kind::MemoryChunks => *b"XHDC",
             Kind::Frame => *b"XHDS",
             Kind::Done => *b"XHDA",
             Kind::Options => *b"XHDO",
@@ -50,7 +52,7 @@ impl Kind {
     }
 
     pub fn from_magic(magic: [u8; 4]) -> Option<Kind> {
-        [Kind::Hello, Kind::Flush, Kind::Panel, Kind::Memory, Kind::Frame, Kind::Done, Kind::Options]
+        [Kind::Hello, Kind::Flush, Kind::Panel, Kind::Memory, Kind::MemoryChunks, Kind::Frame, Kind::Done, Kind::Options]
             .into_iter()
             .find(|k| k.magic() == magic)
     }
@@ -304,8 +306,14 @@ pub fn drain_direct(
             }
         };
         let m = if got.length == Message::BYTES { Message::parse(&packet) } else { None };
-        if let (Some(m), Some(d)) = (m.filter(|m| m.is(Kind::Memory)), direct.as_deref_mut()) {
-            d.take_memory(&m, got.fds); // the kept ones it owns; the rest are closed here
+        if let Some(d) = direct.as_deref_mut() {
+            if let Some(m) = m.filter(|m| m.is(Kind::Memory)) {
+                if got.truncated { d.take_memory(&m, Vec::new()); }
+                else { d.take_memory(&m, got.fds); } // the descriptors it owns; the rest are closed here
+            } else if let Some(m) = m.filter(|m| m.is(Kind::MemoryChunks)) {
+                if got.truncated { d.take_memory_chunks(&m, Vec::new()); }
+                else { d.take_memory_chunks(&m, got.fds); }
+            }
         }
         if got.length == 0 {
             eprintln!("oneios-display: xnuhost closed the socket");
